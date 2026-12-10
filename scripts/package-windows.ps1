@@ -42,7 +42,7 @@ try {
 
     if (-not $NoMsi) {
         # Only the installed copy carries the mark.
-        Set-Content -Encoding ascii -NoNewline (Join-Path $stage "installed-by-msi") "msi"
+        [IO.File]::WriteAllText((Join-Path $stage "installed-by-msi"), "msi")
         $msi = Join-Path $dist "$name.msi"
         wix build installer\windows\beacon.wxs -arch x64 -o $msi `
             -d "Version=$version" -d "StageDir=$stage" -d "IconFile=$root\assets\icon\beacon.ico"
