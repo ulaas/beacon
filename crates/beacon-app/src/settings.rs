@@ -2528,7 +2528,7 @@ mod tests {
         assert!(rig.st.query.is_empty(), "the space is not taken for a search");
         // The arrows move a slider; Enter picks a theme.
         tab_to(&mut rig, Ctl::Slider(Slider::Opacity));
-        assert_eq!(rig.press_key(EditKey::Left), vec![set(&["window", "opacity"], 0.95)]);
+        assert_eq!(rig.press_key(EditKey::Left), vec![set(&["window", "opacity"], 0.85)]);
         tab_to(&mut rig, Ctl::Theme(2));
         assert_eq!(rig.press_key(EditKey::Enter), vec![set(&["theme", "name"], crate::theme::PRESETS[2].id)]);
 

@@ -242,7 +242,7 @@ impl Default for FontConfig {
 
 impl Default for WindowConfig {
     fn default() -> Self {
-        WindowConfig { opacity: 1.0, tab_opacity: 1.0, backdrop: Backdrop::None, shader: false, shader_file: None, shader_file_2: None, shader_file_3: None, padding: 10.0, dim_inactive: 0.35 }
+        WindowConfig { opacity: 0.9, tab_opacity: 1.0, backdrop: Backdrop::None, shader: false, shader_file: None, shader_file_2: None, shader_file_3: None, padding: 10.0, dim_inactive: 0.35 }
     }
 }
 
@@ -407,8 +407,8 @@ mod tests {
     #[test]
     fn empty_file_gives_defaults() {
         let c = Config::parse("").unwrap();
-        assert_eq!((c.window.opacity, c.window.tab_opacity, c.window.backdrop, c.font.size), (1.0, 1.0, Backdrop::None, 16.0));
-        assert!(!c.window.translucent());
+        assert_eq!((c.window.opacity, c.window.tab_opacity, c.window.backdrop, c.font.size), (0.9, 1.0, Backdrop::None, 16.0));
+        assert!(c.window.translucent());
     }
 
     #[test]
