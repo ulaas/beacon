@@ -127,10 +127,12 @@ jobs:
       - name: Check the packages
         run: |
           set -euo pipefail
-          tar -tzf dist/beacon-*-linux-x86_64.tar.gz | grep -q '/bin/beacon$'
+          # grep reads to the end: one that stops at the first match breaks
+          # the pipe, and with pipefail that fails the step.
+          tar -tzf dist/beacon-*-linux-x86_64.tar.gz | grep '/bin/beacon$' >/dev/null
           dpkg-deb --info dist/beacon_*_amd64.deb
-          dpkg-deb --contents dist/beacon_*_amd64.deb | grep -q './usr/bin/beacon$'
-          rpm -qpl dist/beacon-*.rpm | grep -qx /usr/bin/beacon
+          dpkg-deb --contents dist/beacon_*_amd64.deb | grep './usr/bin/beacon$' >/dev/null
+          rpm -qpl dist/beacon-*.rpm | grep -x /usr/bin/beacon >/dev/null
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: beacon-linux

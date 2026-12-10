@@ -35,9 +35,11 @@
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
 
-    <!-- Per-user components keep their key path in HKCU. -->
+    <!-- Per-user components keep their key path in HKCU. One that holds
+         files with such a key path cannot have its GUID made for it, so
+         it has one of its own, which never changes. -->
     <ComponentGroup Id="Program" Directory="INSTALLFOLDER">
-      <Component Id="BeaconExe" Guid="*">
+      <Component Id="BeaconExe" Guid="d5dd0f89-2b82-48c8-b87d-28ce3b47131e">
         <File Id="BeaconExeFile" Source="$(StageDir)\beacon.exe" KeyPath="no" />
         <File Id="MsiMark" Source="$(StageDir)\installed-by-msi" KeyPath="no" />
         <File Id="License" Source="$(StageDir)\LICENSE.txt" KeyPath="no" />
