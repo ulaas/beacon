@@ -657,6 +657,18 @@ fn matches(query: &str, label: &str) -> bool {
     query.split_whitespace().all(|word| label.contains(&word.to_lowercase()))
 }
 
+/// How far in from a pane's right edge a press still takes its scrollbar.
+const BAR_REACH: f32 = 14.0;
+
+/// Where a pane's scrollbar is drawn: the top of its track and the
+/// track's height, then the top of the thumb and the thumb's height.
+fn bar_places(rect: ui::Rect, bar: &beacon_vt::Scrollbar, scale: f32) -> (f32, f32, f32, f32) {
+    let (top, track) = (rect.y + 4.0 * scale, rect.h - 8.0 * scale);
+    let thumb = (track * bar.len as f32 / bar.total as f32).max(24.0 * scale).min(track);
+    let y = top + (track - thumb) * bar.offset as f32 / (bar.total - bar.len).max(1) as f32;
+    (top, track, y, thumb)
+}
+
 pub struct Shell {
     pub tabs: Vec<Tab>,
     pub active: usize,
@@ -760,6 +772,9 @@ pub struct Shell {
     pane_rect: ui::Rect,
     /// The divider being dragged, if any.
     divider_drag: Option<u64>,
+    /// The pane whose scrollbar is being dragged, and how far under the
+    /// top of its thumb the pointer holds it.
+    bar_drag: Option<(PaneId, f32)>,
     next_pane: PaneId,
     /// Mouse buttons currently held down over the pane.
     buttons_down: u32,
@@ -853,6 +868,7 @@ impl Shell {
             pointer: None,
             pane_rect: ui::Rect::default(),
             divider_drag: None,
+            bar_drag: None,
             next_pane: 1,
             buttons_down: 0,
             wheel_rest: 0.0,
@@ -1738,6 +1754,36 @@ impl Shell {
         self.tabs.get(self.active)?.tree.divider_at(px, py, 3.0 * self.scale).map(|d| d.dir)
     }
 
+    /// The pane whose scrollbar the pointer is over, where there is
+    /// scrollback to move through, with its place and position.
+    fn bar_under_pointer(&self) -> Option<(PaneId, ui::Rect, beacon_vt::Scrollbar)> {
+        let (px, py) = self.pointer?;
+        if self.modal() {
+            return None;
+        }
+        let tab = self.tabs.get(self.active)?;
+        let id = tab.tree.pane_at(px, py)?;
+        let rect = tab.tree.rect_of(id)?;
+        let bar = tab.tree.get(id)?.session.term.scrollbar().filter(|bar| bar.total > bar.len)?;
+        (px >= rect.x + rect.w - BAR_REACH * self.scale).then_some((id, rect, bar))
+    }
+
+    /// Scroll a pane so that its scrollbar's thumb is where the pointer
+    /// holds it, `grab` under the thumb's top.
+    fn bar_drag_to(&mut self, id: PaneId, grab: f32) {
+        let (Some((_, py)), scale) = (self.pointer, self.scale) else { return };
+        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        let Some(rect) = tab.tree.rect_of(id) else { return };
+        let Some(pane) = tab.tree.get_mut(id) else { return };
+        let Some(bar) = pane.session.term.scrollbar().filter(|bar| bar.total > bar.len) else { return };
+        let (top, track, _, thumb) = bar_places(rect, &bar, scale);
+        let at = ((py - grab - top) / (track - thumb).max(1.0)).clamp(0.0, 1.0);
+        let delta = (at * (bar.total - bar.len) as f32).round() as isize - bar.offset as isize;
+        if delta != 0 {
+            pane.session.term.scroll_rows(delta);
+        }
+    }
+
     pub fn select(&mut self, index: usize) {
         if index < self.tabs.len() {
             self.active = index;
@@ -1864,6 +1910,14 @@ impl Shell {
             }
             return false;
         }
+        // Dragging a scrollbar moves through the scrollback.
+        if let Some((id, grab)) = self.bar_drag {
+            self.bar_drag_to(id, grab);
+            if action == MouseAction::Release && left {
+                self.bar_drag = None;
+            }
+            return false;
+        }
         if action == MouseAction::Press && !self.modal() && !self.selecting {
             if left
                 && let Some((px, py)) = self.pointer
@@ -1871,6 +1925,18 @@ impl Shell {
                 && let Some(divider) = tab.tree.divider_at(px, py, 3.0 * self.scale)
             {
                 self.divider_drag = Some(divider.id);
+                return false;
+            }
+            // The thumb is taken where it is pressed; a press beside it
+            // on the track brings its middle there first.
+            if left
+                && let Some((_, py)) = self.pointer
+                && let Some((id, rect, bar)) = self.bar_under_pointer()
+            {
+                let (_, _, y, thumb) = bar_places(rect, &bar, self.scale);
+                let grab = if (y..y + thumb).contains(&py) { py - y } else { thumb / 2.0 };
+                self.bar_drag = Some((id, grab));
+                self.bar_drag_to(id, grab);
                 return false;
             }
             // A click in the terminal takes the keyboard from the search
@@ -3435,6 +3501,8 @@ impl Shell {
         let m = self.painter.glyphs.metrics;
         let chrome = [self.theme.chrome[0], self.theme.chrome[1], self.theme.chrome[2]];
         let (thumb_color, line_color, cursor_color) = (self.theme.text_dim, self.theme.panel_border, self.theme.text);
+        // The scrollbar the pointer holds or is over is drawn wider and stronger.
+        let bar_hot = self.bar_drag.map(|(id, _)| id).or_else(|| self.bar_under_pointer().map(|(id, ..)| id));
         let solid = |r: ui::Rect, color: ui::Color| Instance { pos: [r.x, r.y], size: [r.w, r.h], uv_pos: [0.0; 2], uv_size: [0.0; 2], color, kind: beacon_render::KIND_SOLID, clip: beacon_render::NO_CLIP };
         if let Some(tab) = self.tabs.get_mut(self.active) {
             if tab.zoomed {
@@ -3509,14 +3577,14 @@ impl Shell {
                 if let Some(sb) = pane.session.term.scrollbar()
                     && sb.total > sb.len
                 {
-                    let track = rect.h - 8.0 * s;
-                    let thumb = (track * sb.len as f32 / sb.total as f32).max(24.0 * s).min(track);
-                    let y = rect.y + 4.0 * s + (track - thumb) * sb.offset as f32 / (sb.total - sb.len) as f32;
-                    let alpha = if sb.at_bottom() { 0.25 } else { 0.6 };
+                    let (_, _, y, thumb) = bar_places(rect, &sb, s);
+                    let hot = bar_hot == Some(id);
+                    let alpha = if hot { 0.85 } else if sb.at_bottom() { 0.25 } else { 0.6 };
+                    let wide = if hot { 8.0 } else { 5.0 } * s;
                     self.overlay.push(Instance {
-                        pos: [rect.x + rect.w - 9.0 * s, y.round()],
-                        size: [5.0 * s, thumb.round()],
-                        uv_pos: [2.5 * s, 0.0],
+                        pos: [rect.x + rect.w - 4.0 * s - wide, y.round()],
+                        size: [wide, thumb.round()],
+                        uv_pos: [wide / 2.0, 0.0],
                         uv_size: [0.0; 2],
                         color: [thumb_color[0], thumb_color[1], thumb_color[2], alpha],
                         kind: beacon_render::KIND_ROUNDED,
@@ -3726,6 +3794,47 @@ mod tests {
             return;
         }
         goes_to_prompts("bash", "seq 200; echo end-$((40 + 2))");
+    }
+
+    /// The scrollbar is dragged, and a press on its track goes there.
+    #[test]
+    fn the_scrollbar_is_dragged_through_the_scrollback() {
+        use beacon_vt::{MouseAction, MouseButton};
+        let mut shell = super::Shell::new(&crate::config::Config::default(), 1.0, std::sync::Arc::new(|| {}));
+        shell.new_tab(None);
+        let rect = super::ui::Rect { x: 0.0, y: 40.0, w: 800.0, h: 408.0 };
+        let (id, tab) = (shell.tabs[0].focus, &mut shell.tabs[0]);
+        tab.tree.layout(rect, 1.0);
+        shell.pane_rect = rect;
+        let lines: String = (0..300).map(|n| format!("line {n}\r\n")).collect();
+        shell.tabs[0].tree.get_mut(id).unwrap().session.term.write(lines.as_bytes());
+        let bar = |shell: &super::Shell| shell.tabs[0].tree.get(id).unwrap().session.term.scrollbar().unwrap();
+        let start = bar(&shell);
+        assert!(start.at_bottom() && start.total > start.len);
+        let left = Some(MouseButton::Left);
+        // Taken by its thumb and pulled to the top, then let go.
+        let (_, _, y, thumb) = super::bar_places(rect, &start, 1.0);
+        shell.pointer = Some((795.0, y + thumb / 2.0));
+        assert!(!shell.mouse(MouseAction::Press, left, 0));
+        assert_eq!(bar(&shell).offset, start.offset, "taking the thumb moves nothing");
+        shell.pointer = Some((795.0, 0.0));
+        shell.mouse(MouseAction::Motion, None, 0);
+        assert_eq!(bar(&shell).offset, 0);
+        shell.pointer = Some((300.0, 900.0));
+        shell.mouse(MouseAction::Motion, None, 0);
+        assert!(bar(&shell).at_bottom(), "the drag goes on with the pointer off the bar");
+        shell.mouse(MouseAction::Release, left, 0);
+        assert!(shell.bar_drag.is_none() && !shell.selecting);
+        // A press on the track above the thumb goes there.
+        shell.pointer = Some((795.0, rect.y + rect.h / 2.0));
+        shell.mouse(MouseAction::Press, left, 0);
+        shell.mouse(MouseAction::Release, left, 0);
+        let half = bar(&shell);
+        assert!(half.offset > 0 && half.offset < start.offset, "{half:?}");
+        // Beside the bar, a press selects as before.
+        shell.pointer = Some((400.0, 200.0));
+        shell.mouse(MouseAction::Press, left, 0);
+        assert!(shell.selecting && shell.bar_drag.is_none());
     }
 
     /// Bash on Windows, as Git brings it, where it is installed: as it
