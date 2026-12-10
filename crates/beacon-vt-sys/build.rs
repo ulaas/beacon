@@ -79,7 +79,21 @@ fn main() {
         }
     };
 
-    println!("cargo:rustc-link-search=native={}", prefix.join("lib").display());
+    // The install tree holds the shared library beside the static one,
+    // and Apple's linker takes the shared one when it finds both, which
+    // nothing then finds when the program starts. So there the static
+    // library is linked from a directory that holds it alone.
+    let lib_dir = if target.contains("apple") {
+        let alone = PathBuf::from(env::var("OUT_DIR").unwrap()).join("ghostty-vt-static");
+        std::fs::create_dir_all(&alone).expect("create the directory for the static library");
+        let from = prefix.join("lib").join("libghostty-vt.a");
+        std::fs::copy(&from, alone.join("libghostty-vt.a")).unwrap_or_else(|e| panic!("copy {}: {e}", from.display()));
+        println!("cargo:rerun-if-changed={}", from.display());
+        alone
+    } else {
+        prefix.join("lib")
+    };
+    println!("cargo:rustc-link-search=native={}", lib_dir.display());
     println!(
         "cargo:rustc-link-lib=static={}",
         if windows { "ghostty-vt-static" } else { "ghostty-vt" }
