@@ -1280,7 +1280,20 @@ impl Shell {
         let Some((pipe, launch)) = self.mux_at.clone() else { return };
         self.save_layout();
         allow_foreground();
-        let client = match beacon_mux::Client::connect_as(&pipe, Some(launch), attach, self.wake.clone()) {
+        // The session this window has just left may still count as
+        // shown, until the daemon has seen the window go: it is asked for
+        // again for a moment before that is believed.
+        let mut tries = if attach == self.last_session { 20 } else { 0 };
+        let client = loop {
+            match beacon_mux::Client::connect_as(&pipe, Some(launch.clone()), attach, self.wake.clone()) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries > 0 => {
+                    tries -= 1;
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                other => break other,
+            }
+        };
+        let client = match client {
             Ok(client) => client,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return self.notify(&format!("Session {attach} is open in another window, which was asked to come forward."), false),
             Err(e) => return self.notify(&format!("Could not open the session: {e}"), true),
@@ -3704,6 +3717,14 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn the_view_goes_to_the_prompts_bash_marks() {
+        // Bash marks where a command's output starts from 4.4 on, and
+        // its prompts are marked from then on: macOS comes with 3.2.
+        let version = std::process::Command::new("bash").args(["-c", "echo $((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1]))"]).output().ok();
+        let version: u32 = version.and_then(|out| String::from_utf8(out.stdout).ok()).and_then(|text| text.trim().parse().ok()).unwrap_or(0);
+        if version < 404 {
+            eprintln!("bash is {version}: older than 4.4, or not here; its prompts are not marked");
+            return;
+        }
         goes_to_prompts("bash", "seq 200; echo end-$((40 + 2))");
     }
 
