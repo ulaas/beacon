@@ -6,8 +6,10 @@
 #   macOS arm64      beacon-<v>-macos-arm64.dmg, beacon-<v>-macos-arm64.tar.gz
 # and SHA256SUMS-<system>.txt beside them, which the updater checks every
 # download against. Nothing is built until CI has passed on the tagged
-# commit. The packages are not code-signed: Windows SmartScreen and macOS
-# Gatekeeper ask once before the first start.
+# commit. The macOS app and disk image are signed with a Developer ID and
+# notarized when the repository has the MACOS_* secrets (see that job),
+# and signed ad hoc without them. The Windows and Linux packages are not
+# signed: Windows SmartScreen asks once before the first start.
 # To release: raise the version, push, then `git tag v<version> && git push origin v<version>`.
 name: Release
 
@@ -149,6 +151,9 @@ jobs:
     needs: ci-gate
     runs-on: macos-latest
     continue-on-error: true
+    env:
+      # Secrets cannot be read in a step's condition; this can.
+      HAS_MACOS_SIGNING: ${{ secrets.MACOS_CERTIFICATE_P12 != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -166,8 +171,54 @@ jobs:
       - name: Unpack libghostty-vt
         working-directory: vendor/libghostty-vt
         run: tar -xzf libghostty-vt-1.0.2.tar.gz && tar -xzf libghostty-vt-1.0.2-deps.tar.gz
+      # The Developer ID certificate goes into a keychain of this run's own,
+      # and the App Store Connect key for notarizing into a profile there.
+      - name: Set up signing and notarizing
+        if: env.HAS_MACOS_SIGNING == 'true'
+        env:
+          P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+          NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER }}
+        run: |
+          set -euo pipefail
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          kc_pw="$(uuidgen)"
+          security create-keychain -p "$kc_pw" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$kc_pw" "$kc"
+          printf '%s' "$P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$P12_PASSWORD" -f pkcs12 -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kc_pw" "$kc" > /dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          security find-identity -v -p codesigning "$kc" | grep -qF "$IDENTITY"
+          printf '%s\n' "$NOTARY_KEY" > "$RUNNER_TEMP/notary.p8"
+          xcrun notarytool store-credentials ci-notary --key "$RUNNER_TEMP/notary.p8" \
+            --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" --keychain "$kc"
+          rm -f "$RUNNER_TEMP/notary.p8"
+          {
+            echo "MACOS_SIGN_IDENTITY=$IDENTITY"
+            echo "MACOS_NOTARY_PROFILE=ci-notary"
+          } >> "$GITHUB_ENV"
       - name: Build and package
         run: ./scripts/package-macos.sh
+      - name: Gatekeeper accepts the notarized app and disk image
+        if: env.HAS_MACOS_SIGNING == 'true'
+        run: |
+          set -euo pipefail
+          dmg=$(ls dist/*.dmg)
+          spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
+          xcrun stapler validate "$dmg"
+          check="$RUNNER_TEMP/check"
+          mkdir -p "$check" && tar -xzf dist/*.tar.gz -C "$check"
+          spctl --assess --type execute --verbose=2 "$check/Beacon.app"
+          xcrun stapler validate "$check/Beacon.app"
+      - name: Remove the signing keychain
+        if: always() && env.HAS_MACOS_SIGNING == 'true'
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: beacon-macos

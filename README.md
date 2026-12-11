@@ -52,9 +52,9 @@ Download the package for your system from the
 | Linux x86_64 | `beacon_<version>_amd64.deb` or `beacon-<version>-1.x86_64.rpm`; or the `.tar.gz`, to unpack anywhere |
 | macOS (Apple silicon) | `beacon-<version>-macos-arm64.dmg`: open it and drag Beacon to Applications |
 
-The packages are not code-signed yet. Windows asks once before the
-first start ("More info", then "Run anyway"), and macOS too
-(Control-click Beacon, then "Open").
+The macOS app is signed and notarized by Apple, so it opens without a
+warning. The Windows packages are not code-signed yet: Windows asks once
+before the first start ("More info", then "Run anyway").
 
 Each release lists the SHA-256 of its files in `SHA256SUMS-<system>.txt`.
 

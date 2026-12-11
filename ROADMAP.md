@@ -137,8 +137,8 @@ Version 0.4.0, December 2026.
 
 ## Later
 
-- Code signing on Windows and notarization on macOS, so neither asks
-  before the first start.
+- Code signing on Windows, so it does not ask before the first start
+  (macOS releases are already notarized).
 - macOS: it builds and is packaged, but has hardly been run. Native
   text (Core Text), translucency and blur still to come.
 - Linux, which runs with the session daemon on a Unix socket and icons

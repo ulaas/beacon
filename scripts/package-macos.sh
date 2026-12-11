@@ -8,8 +8,11 @@
 #   SHA256SUMS-macos.txt            the SHA-256 of each, which the updater checks
 #
 # The app is signed ad hoc unless MACOS_SIGN_IDENTITY names a Developer ID
-# Application identity in the keychain. An ad hoc signed app is not
-# notarized: the first time, open it with Control-click > Open.
+# Application identity in the keychain. With that, MACOS_NOTARY_PROFILE (a
+# profile saved with `xcrun notarytool store-credentials`) also has Apple
+# notarize the app and the disk image, and staples the ticket to each, so
+# Gatekeeper opens them without asking even offline. An ad hoc signed app
+# is not notarized: the first time, open it with Control-click > Open.
 #
 # Options: --skip-build (package target/aarch64-apple-darwin/release/beacon).
 # Needs Xcode's command line tools: sips, iconutil, codesign, hdiutil.
@@ -64,6 +67,22 @@ else
 fi
 codesign --verify --strict "$app"
 
+notarize() {
+    xcrun notarytool submit "$1" --keychain-profile "$MACOS_NOTARY_PROFILE" --wait --timeout 30m
+}
+notary="${MACOS_NOTARY_PROFILE:-}"
+if [ -n "$notary" ] && [ "$identity" = "-" ]; then
+    echo "MACOS_NOTARY_PROFILE needs MACOS_SIGN_IDENTITY: an ad hoc signed app cannot be notarized" >&2
+    exit 1
+fi
+# The app itself, so that the copy in the tarball, which the updater
+# installs, carries its ticket too.
+if [ -n "$notary" ]; then
+    ditto -c -k --keepParent "$app" "$work/Beacon.zip"
+    notarize "$work/Beacon.zip"
+    xcrun stapler staple "$app"
+fi
+
 base="beacon-$version-macos-arm64"
 tar -C "$work" -czf "$dist/$base.tar.gz" Beacon.app
 
@@ -75,6 +94,10 @@ rm -f "$dist/$base.dmg"
 hdiutil create -volname "Beacon $version" -srcfolder "$image" -fs HFS+ -format UDZO -ov "$dist/$base.dmg" >/dev/null
 if [ "$identity" != "-" ]; then
     codesign --force --timestamp --sign "$identity" "$dist/$base.dmg"
+fi
+if [ -n "$notary" ]; then
+    notarize "$dist/$base.dmg"
+    xcrun stapler staple "$dist/$base.dmg"
 fi
 
 (cd "$dist" && shasum -a 256 "$base.dmg" "$base.tar.gz" > SHA256SUMS-macos.txt)
