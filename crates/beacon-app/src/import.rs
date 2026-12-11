@@ -2,10 +2,10 @@
 //! and its size, the window's opacity and padding, read from the
 //! settings file that terminal keeps; and with them the shortcuts set
 //! there for things Beacon does too. Windows Terminal, Alacritty,
-//! Ghostty and kitty are known. Only ever reads those files.
+//! Ghostty and kitty are known, including local Ghostty themes.
 
 use crate::settings::Edit;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -489,10 +489,30 @@ fn pairs(text: &str, equals: bool) -> Vec<(String, String)> {
         .collect()
 }
 
-fn ghostty(text: &str) -> Result<Found, String> {
+fn read_ghostty_theme(config: &Path, theme: &str) -> Option<String> {
+    if matches!(theme, "" | "." | "..") || theme.contains(['/', '\\', ':']) {
+        return None;
+    }
+    let themes = config.parent()?.join("themes").canonicalize().ok()?;
+    let path = themes.join(theme).canonicalize().ok()?;
+    if !path.starts_with(&themes) || !path.is_file() {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+fn ghostty(text: &str, config: Option<&Path>) -> Result<Found, String> {
+    let settings = pairs(text, true);
+    let theme = settings.iter().rev().find_map(|(key, value)| {
+        (key == "theme").then(|| value.trim_matches('"').trim().to_owned())
+    });
+    let theme_text = theme.as_deref().and_then(|theme| read_ghostty_theme(config?, theme));
+    // Theme colours are defaults. Explicit settings still win for each colour and palette slot.
+    let theme_colours = theme_text.iter().flat_map(|text| pairs(text, true)).filter(|(key, _)| {
+        matches!(key.as_str(), "background" | "foreground" | "cursor-color" | "selection-background" | "palette")
+    });
     let mut found = Found::default();
-    let mut theme = None;
-    for (key, value) in pairs(text, true) {
+    for (key, value) in theme_colours.chain(settings) {
         match key.as_str() {
             "background" => found.background = color(&value),
             "foreground" => found.foreground = color(&value),
@@ -509,7 +529,6 @@ fn ghostty(text: &str) -> Result<Found, String> {
             "font-size" => found.size = number(&value),
             "background-opacity" => found.opacity = number(&value).map(|v| v.clamp(0.0, 1.0)),
             "window-padding-x" => found.padding = number(&value),
-            "theme" => theme = Some(value),
             // `keys=action`; a word and a colon before the keys says how
             // widely they hold, and `>` joins keys pressed one after another.
             "keybind" => {
@@ -522,8 +541,8 @@ fn ghostty(text: &str) -> Result<Found, String> {
         }
     }
     found.keys_note();
-    if let Some(theme) = theme.filter(|_| found.background.is_none()) {
-        found.notes.push(format!("Its theme \u{201c}{}\u{201d} is a file of Ghostty\u{2019}s own, which was not read, so the colours were left as they are.", theme.trim_matches('"')));
+    if let Some(theme) = theme.filter(|_| theme_text.is_none() && found.background.is_none()) {
+        found.notes.push(format!("Its theme \u{201c}{theme}\u{201d} is a file of Ghostty\u{2019}s own, which was not read, so the colours were left as they are."));
     }
     Ok(found)
 }
@@ -565,14 +584,18 @@ pub fn parse(kind: Kind, text: &str) -> Result<Found, String> {
     match kind {
         Kind::WindowsTerminal => windows_terminal(text),
         Kind::Alacritty => alacritty(text),
-        Kind::Ghostty => ghostty(text),
+        Kind::Ghostty => ghostty(text, None),
         Kind::Kitty => kitty(text),
     }
 }
 
 pub fn read(source: &Source) -> Result<Found, String> {
     let text = std::fs::read_to_string(&source.path).map_err(|e| format!("Cannot read {}: {e}", source.path.display()))?;
-    parse(source.kind, &text).map_err(|e| format!("{}: {e}", source.path.display()))
+    let found = match source.kind {
+        Kind::Ghostty => ghostty(&text, Some(&source.path)),
+        kind => parse(kind, &text),
+    };
+    found.map_err(|e| format!("{}: {e}", source.path.display()))
 }
 
 /// `a` with `t` of `b` mixed in.
@@ -762,6 +785,45 @@ mod tests {
         let found = parse(Kind::Kitty, "font_family      Fira Code\nfont_size 11.0\nbackground #fdf6e3\nforeground #657b83\ncolor0 #073642\ncolor15 #fdf6e3\ncursor #586e75\nbackground_opacity 1.0\nwindow_padding_width 4 8\ninclude theme.conf\n").unwrap();
         assert_eq!((found.background, found.foreground, found.cursor, found.palette[0], found.palette[15]), (Some(0xfdf6e3), Some(0x657b83), Some(0x586e75), Some(0x073642), Some(0xfdf6e3)));
         assert_eq!((found.font.as_deref(), found.size, found.opacity, found.padding, found.notes.len()), (Some("Fira Code"), Some(11.0), Some(1.0), Some(4.0), 1));
+    }
+
+    #[test]
+    fn ghostty_import_reads_local_theme_colours() {
+        let dir = std::env::temp_dir().join(format!("beacon-ghostty-theme-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let themes = dir.join("themes");
+        std::fs::create_dir(&themes).unwrap();
+        std::fs::write(
+            themes.join("My Theme"),
+            "background = #123456\nforeground = #abcdef\ncursor-color = #334455\nselection-background = #223344\npalette = 1=#aa0000\npalette = 2=#00aa00\nfont-family = Theme Font\n",
+        ).unwrap();
+        let source = Source { kind: Kind::Ghostty, path: dir.join("config") };
+        std::fs::write(
+            &source.path,
+            "foreground = #ffffff\ntheme = \"My Theme\"\npalette = 1=#bb0000\nfont-size = 12\n",
+        ).unwrap();
+        let found = read(&source).unwrap();
+
+        std::fs::write(&source.path, "theme = Built-in Theme\n").unwrap();
+        let missing = read(&source).unwrap();
+
+        std::fs::write(dir.join("elsewhere"), "background = #112233\n").unwrap();
+        std::fs::write(&source.path, "theme = ../elsewhere\n").unwrap();
+        let outside = read(&source).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(found.background, Some(0x123456));
+        assert_eq!(found.foreground, Some(0xffffff));
+        assert_eq!(found.cursor, Some(0x334455));
+        assert_eq!(found.selection, Some(0x223344));
+        assert_eq!(found.palette[1], Some(0xbb0000));
+        assert_eq!(found.palette[2], Some(0x00aa00));
+        assert_eq!(found.font, None);
+        assert_eq!(found.size, Some(12.0));
+        assert!(found.notes.is_empty());
+        assert_eq!(missing.background, None);
+        assert!(missing.notes[0].contains("Built-in Theme"));
+        assert_eq!(outside.background, None);
     }
 
     #[test]
