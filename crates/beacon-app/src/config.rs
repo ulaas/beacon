@@ -225,7 +225,13 @@ pub struct ThemeConfig {
 }
 
 fn default_shell() -> String {
-    if cfg!(windows) { "cmd.exe".into() } else { std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()) }
+    if cfg!(windows) {
+        return "cmd.exe".into();
+    }
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+    // On macOS a terminal starts a login shell, as Terminal does: what is
+    // set up for every session (Homebrew, for one) is in its login files.
+    if cfg!(target_os = "macos") { format!("{shell} -l") } else { shell }
 }
 
 impl Default for Config {

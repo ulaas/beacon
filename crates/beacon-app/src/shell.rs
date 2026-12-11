@@ -29,6 +29,16 @@ const ID_DRAG: Id = 2;
 const ID_MINIMIZE: Id = 3;
 const ID_MAXIMIZE: Id = 4;
 const ID_CLOSE: Id = 5;
+
+/// Height of the title bar, in logical pixels (points on macOS).
+pub const TITLE_BAR_HEIGHT: f32 = 40.0;
+/// Room for the system's window buttons at the left of the title bar on
+/// macOS, where Beacon draws none of its own at the right; elsewhere it
+/// draws minimise, maximise and close, 46 each.
+#[cfg(target_os = "macos")]
+const SYSTEM_BUTTONS: (f32, f32) = (crate::macos::BUTTONS_WIDTH, 0.0);
+#[cfg(not(target_os = "macos"))]
+const SYSTEM_BUTTONS: (f32, f32) = (0.0, 3.0 * 46.0);
 const ID_PANE: Id = 6;
 const ID_SCRIM: Id = 7;
 const ID_PALETTE: Id = 8;
@@ -1918,6 +1928,13 @@ impl Shell {
             }
             return false;
         }
+        // A press while a selection drag is still going means its release
+        // was never seen (macOS may not report it, such as after the
+        // pointer left the window): end that drag, then take the press as
+        // any other, so a click elsewhere can focus another pane.
+        if action == MouseAction::Press && self.selecting {
+            self.end_selection_drag();
+        }
         if action == MouseAction::Press && !self.modal() && !self.selecting {
             if left
                 && let Some((px, py)) = self.pointer
@@ -1947,16 +1964,15 @@ impl Shell {
         }
 
         // A selection drag in progress owns the pointer, even outside the pane.
+        // Its release ends it even where the pointer is not known.
         if self.selecting {
-            let (Some(at), geometry) = (self.select_point(), self.select_geometry()) else { return false };
-            let Some(s) = self.active_session() else { return false };
-            match action {
-                MouseAction::Motion => s.term.select_drag(at, geometry, mod_bits & mods::ALT != 0),
-                MouseAction::Release if left => {
-                    s.term.select_release(at);
-                    self.selecting = false;
-                }
-                _ => {}
+            if action == MouseAction::Release && left {
+                self.end_selection_drag();
+            } else if action == MouseAction::Motion
+                && let (Some(at), geometry) = (self.select_point(), self.select_geometry())
+                && let Some(s) = self.active_session()
+            {
+                s.term.select_drag(at, geometry, mod_bits & mods::ALT != 0);
             }
             return false;
         }
@@ -1994,6 +2010,16 @@ impl Shell {
             self.selecting = true;
         }
         false
+    }
+
+    /// Finish a selection drag where the pointer is, if it is known.
+    fn end_selection_drag(&mut self) {
+        self.selecting = false;
+        if let Some(at) = self.select_point()
+            && let Some(s) = self.active_session()
+        {
+            s.term.select_release(at);
+        }
     }
 
     /// The pointer as a terminal cell (clamped to the grid) plus its
@@ -3260,7 +3286,8 @@ impl Shell {
         // The session's name, when there are sessions: a button to the list.
         let session = self.session_name().map(|name| name.chars().take(24).collect::<String>());
         let chip_w = session.as_ref().map_or(0.0, |name| (48.0 + 7.5 * name.chars().count() as f32) * s);
-        let mut avail = self.size.0 as f32 - 290.0 * s - chip_w;
+        let (buttons_left, buttons_right) = SYSTEM_BUTTONS;
+        let mut avail = self.size.0 as f32 - (290.0 - 3.0 * 46.0 + buttons_left + buttons_right) * s - chip_w;
         let compact = avail / (n.max(1) as f32) < 110.0 * s;
         // The active tab keeps room for some of its title and its close button.
         let active_extra = if compact { 52.0 * s } else { 0.0 };
@@ -3303,20 +3330,23 @@ impl Shell {
 
         let window_button = |id: Id, glyph: &str, hover: ui::Color| ui::row().id(id).w(46.0 * s).fill_h().center().hover_bg(hover).hover_fg(t.text).child(self.icon(glyph, 10.0, t.text_dim));
 
-        let title_bar = ui::row()
-            .h(40.0 * s)
+        let mut title_bar = ui::row()
+            .h(TITLE_BAR_HEIGHT * s)
             .gap(4.0 * s)
-            .child(El::default().w(4.0 * s))
+            .child(El::default().w((4.0 + buttons_left) * s))
             .children(tabs)
             .children(more)
             .child(ui::row().id(ID_NEW_TAB).w(30.0 * s).h(30.0 * s).center().radius(7.0 * s).hover_bg(t.hover).child(self.icon("\u{E710}", 10.0, t.text_dim)))
             .child(ui::spacer().min_w(48.0 * s).fill_h().id(ID_DRAG))
             .children(session.map(|name| ui::row().id(ID_SESSIONS).h(28.0 * s).pad(10.0 * s, 0.0).gap(8.0 * s).radius(7.0 * s).hover_bg(t.hover).child(self.icon("\u{E7C4}", 11.0, t.text_dim)).child(ui::text(name, 12.0 * s, t.text_dim)).children((!self.calling.is_empty()).then(|| El::default().w(7.0 * s).h(7.0 * s).radius(3.5 * s).bg(t.waiting)))))
             .child(El::default().w(if chip_w > 0.0 { 6.0 * s } else { 0.0 }))
-            .child(window_button(ID_SETTINGS, "\u{E713}", t.hover))
-            .child(window_button(ID_MINIMIZE, "\u{E921}", t.hover))
-            .child(window_button(ID_MAXIMIZE, if self.maximized { "\u{E923}" } else { "\u{E922}" }, t.hover))
-            .child(window_button(ID_CLOSE, "\u{E8BB}", t.danger));
+            .child(window_button(ID_SETTINGS, "\u{E713}", t.hover));
+        if buttons_right > 0.0 {
+            title_bar = title_bar
+                .child(window_button(ID_MINIMIZE, "\u{E921}", t.hover))
+                .child(window_button(ID_MAXIMIZE, if self.maximized { "\u{E923}" } else { "\u{E922}" }, t.hover))
+                .child(window_button(ID_CLOSE, "\u{E8BB}", t.danger));
+        }
 
         let mut body = ui::row().grow();
         if self.sidebar {
@@ -3835,6 +3865,40 @@ mod tests {
         shell.pointer = Some((400.0, 200.0));
         shell.mouse(MouseAction::Press, left, 0);
         assert!(shell.selecting && shell.bar_drag.is_none());
+    }
+
+    /// A selection drag whose release is not seen as it should be, as on
+    /// macOS, does not keep the mouse from the other panes.
+    #[test]
+    fn a_lost_release_does_not_hold_the_selection() {
+        use beacon_vt::{MouseAction, MouseButton};
+        let mut shell = super::Shell::new(&crate::config::Config::default(), 1.0, std::sync::Arc::new(|| {}));
+        shell.new_tab(None);
+        shell.split(super::Dir::Right);
+        let rect = super::ui::Rect { x: 0.0, y: 40.0, w: 800.0, h: 408.0 };
+        shell.tabs[0].tree.layout(rect, 1.0);
+        shell.pane_rect = rect;
+        let left = Some(MouseButton::Left);
+        let focus = |shell: &super::Shell| shell.tabs[0].focus;
+        let right_pane = focus(&shell);
+        // Released where the pointer is not known, such as outside the window.
+        shell.pointer = Some((100.0, 200.0));
+        shell.mouse(MouseAction::Press, left, 0);
+        let left_pane = focus(&shell);
+        assert!(shell.selecting && left_pane != right_pane);
+        shell.pointer = None;
+        shell.mouse(MouseAction::Release, left, 0);
+        assert!(!shell.selecting, "the release ends the drag");
+        // Not released at all: a press in the other pane focuses it and
+        // starts a selection there.
+        shell.pointer = Some((100.0, 200.0));
+        shell.mouse(MouseAction::Press, left, 0);
+        shell.pointer = Some((600.0, 200.0));
+        shell.mouse(MouseAction::Press, left, 0);
+        assert_eq!(focus(&shell), right_pane);
+        assert!(shell.selecting);
+        shell.mouse(MouseAction::Release, left, 0);
+        assert!(!shell.selecting);
     }
 
     /// Bash on Windows, as Git brings it, where it is installed: as it

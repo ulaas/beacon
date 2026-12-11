@@ -152,7 +152,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "beacon-app"
-version = "0.4.41"
+version = "0.4.42"
 dependencies = [
  "arboard",
  "beacon-mux",
@@ -161,6 +161,8 @@ dependencies = [
  "beacon-ui",
  "beacon-vt",
  "flate2",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
  "png",
  "pollster",
  "rustls",
@@ -180,7 +182,7 @@ dependencies = [
 
 [[package]]
 name = "beacon-mux"
-version = "0.4.41"
+version = "0.4.42"
 dependencies = [
  "beacon-pty",
  "beacon-vt",
@@ -191,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "beacon-pty"
-version = "0.4.41"
+version = "0.4.42"
 dependencies = [
  "beacon-vt",
  "libc",
@@ -200,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "beacon-render"
-version = "0.4.41"
+version = "0.4.42"
 dependencies = [
  "beacon-vt",
  "bytemuck",
@@ -212,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "beacon-ui"
-version = "0.4.41"
+version = "0.4.42"
 dependencies = [
  "beacon-render",
  "taffy",
@@ -221,14 +223,14 @@ dependencies = [
 
 [[package]]
 name = "beacon-vt"
-version = "0.4.41"
+version = "0.4.42"
 dependencies = [
  "beacon-vt-sys",
 ]
 
 [[package]]
 name = "beacon-vt-sys"
-version = "0.4.41"
+version = "0.4.42"
 dependencies = [
  "bindgen",
 ]
@@ -3645,7 +3647,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.4.41"
+version = "0.4.42"
 dependencies = [
  "png",
 ]

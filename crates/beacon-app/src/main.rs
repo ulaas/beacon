@@ -38,6 +38,8 @@ mod effects;
 mod integration;
 mod keymap;
 mod keys;
+#[cfg(target_os = "macos")]
+mod macos;
 mod mcp;
 mod panes;
 mod profiles;
@@ -500,6 +502,10 @@ fn edit_key(key: &Key) -> Option<EditKey> {
 
 /// Which edge or corner of a borderless window the pointer is on.
 fn resize_direction(pos: (f32, f32), size: (u32, u32), border: f32) -> Option<ResizeDirection> {
+    // macOS gives the window its own frame, which resizes it.
+    if cfg!(target_os = "macos") {
+        return None;
+    }
     let (w, h) = (size.0 as f32, size.1 as f32);
     let (left, right) = (pos.0 < border, pos.0 >= w - border);
     let (top, bottom) = (pos.1 < border, pos.1 >= h - border);
@@ -915,6 +921,13 @@ impl ApplicationHandler<()> for App {
             }
             desc.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
         }
+        #[cfg(target_os = "macos")]
+        {
+            // The system's close, minimise and zoom buttons, over Beacon's
+            // own title bar: see `macos`.
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            attrs = attrs.with_decorations(true).with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true);
+        }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
             // The name the desktop knows the program by: that of the entry
@@ -924,6 +937,8 @@ impl ApplicationHandler<()> for App {
         }
         let window = Arc::new(el.create_window(attrs).unwrap());
         window.set_ime_allowed(true);
+        #[cfg(target_os = "macos")]
+        macos::place_window_buttons(&window, shell::TITLE_BAR_HEIGHT as f64);
         let instance = wgpu::Instance::new(desc);
         let surface = instance.create_surface(window.clone()).unwrap();
         let (adapter, device, queue) = pollster::block_on(device(&instance, Some(&surface)));
@@ -1092,6 +1107,8 @@ impl App {
                     g.surface.configure(&g.device, &g.config);
                 }
                 g.shell.maximized = g.window.is_maximized();
+                #[cfg(target_os = "macos")]
+                macos::place_window_buttons(&g.window, shell::TITLE_BAR_HEIGHT as f64);
                 // Draw at the new size now, not at the next turn of the
                 // loop: until a frame is shown the resized surface is
                 // empty, and a see-through window shows that as a flicker.
@@ -1564,12 +1581,62 @@ fn files_changed(seen: &mut HashMap<PathBuf, Option<SystemTime>>, paths: &[PathB
     changed
 }
 
+/// An app started from the Finder or the Dock gets the system's bare
+/// PATH, not the one the user's login files set up (Homebrew's
+/// /opt/homebrew/bin, for one), so the shells and agents Beacon starts
+/// would not find what they find in Terminal. Ask the login shell for its
+/// PATH and take that. Started from a terminal, Beacon has it already.
+#[cfg(target_os = "macos")]
+fn take_login_path() {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    if std::env::var_os("TERM").is_some() {
+        return;
+    }
+    let shell = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).unwrap_or_else(|| "/bin/zsh".into());
+    // The mark sets the PATH apart from anything the login files print.
+    const MARK: &str = "\n=beacon-path=";
+    let Ok(mut child) = Command::new(&shell)
+        .args(["-l", "-c", &format!("printf '%s%s' '{MARK}' \"$PATH\"")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let Some(mut out) = child.stdout.take() else { return };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = out.read_to_string(&mut text);
+        let _ = tx.send(text);
+    });
+    // Login files that hang or wait for input must not hold the window back.
+    let Ok(text) = rx.recv_timeout(Duration::from_secs(3)) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return;
+    };
+    let _ = (child.wait(), reader.join());
+    if let Some((_, path)) = text.rsplit_once(MARK)
+        && path.starts_with('/')
+        && !path.contains('\n')
+    {
+        // SAFETY: the first thing main does; the reader thread has ended
+        // and no other thread has been started that reads the environment.
+        unsafe { std::env::set_var("PATH", path) };
+    }
+}
+
 fn main() {
     #[cfg(windows)]
     // SAFETY: a plain system call with no pointers; failing is fine.
     unsafe {
         windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS);
     }
+    #[cfg(target_os = "macos")]
+    take_login_path();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Run the Windows installer of an update once the window that
     // downloaded it has closed, then start the new version.

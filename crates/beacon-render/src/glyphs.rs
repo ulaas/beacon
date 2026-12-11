@@ -59,7 +59,8 @@ impl Fonts {
         if cfg!(windows) {
             Fonts { mono: "Cascadia Mono".into(), ui: "Segoe UI Variable".into(), icons: "Segoe Fluent Icons".into(), line_height: 1.3 }
         } else if cfg!(target_os = "macos") {
-            Fonts { mono: "Menlo".into(), ui: "Helvetica Neue".into(), icons: "Apple Symbols".into(), line_height: 1.3 }
+            // Apple Symbols has none of the icons at their code points.
+            Fonts { mono: "Menlo".into(), ui: "Helvetica Neue".into(), icons: BUILT_IN_ICONS.into(), line_height: 1.3 }
         } else {
             Fonts { mono: "DejaVu Sans Mono".into(), ui: "DejaVu Sans".into(), icons: BUILT_IN_ICONS.into(), line_height: 1.3 }
         }
