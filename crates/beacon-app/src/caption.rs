@@ -21,7 +21,9 @@ use std::sync::{Arc, Mutex};
 use beacon_ui::Rect;
 use winit::window::{ResizeDirection, Window};
 
-/// What lies under a point of a window, for the system.
+/// What lies under a point of a window, for the system. Only Windows
+/// asks.
+#[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
     /// Beacon's own: a click there is Beacon's to answer.
@@ -45,6 +47,7 @@ pub struct Regions {
 
 impl Regions {
     /// What is at `(x, y)` in a window `size` pixels large.
+    #[cfg(any(windows, test))]
     pub fn hit(&self, x: f32, y: f32, size: (f32, f32), maximized: bool) -> Hit {
         if let Some(dir) = edge_at((x, y), size, self.border).filter(|_| !maximized) {
             Hit::Edge(dir)
