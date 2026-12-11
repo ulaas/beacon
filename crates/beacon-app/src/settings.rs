@@ -13,7 +13,7 @@ use crate::{
     theme::{Backdrop, Theme},
 };
 use beacon_render::{Font, Fonts};
-use beacon_ui::{self as ui, Color, El, Frame, Id, TextInput};
+use beacon_ui::{self as ui, Color, El, Frame, Id, Rect, TextInput};
 use crate::theme::PALETTE_NAMES;
 use winit::keyboard::{KeyCode, ModifiersState};
 
@@ -869,6 +869,14 @@ impl Settings {
     /// controls: where the window it is in is moved by.
     pub fn on_header(&self, frame: &Frame, at: (f32, f32), s: f32) -> bool {
         at.1 < 64.0 * s && frame.hit(at.0, at.1) == self.id_of(Ctl::Panel)
+    }
+
+    /// Where the window is moved from, as `on_header` finds it: the
+    /// dialog's top band, and what is drawn over it.
+    pub fn header(&self, frame: &Frame, size: (f32, f32), s: f32) -> (Vec<Rect>, Vec<Rect>) {
+        let Some(panel) = self.id_of(Ctl::Panel) else { return (Vec::new(), Vec::new()) };
+        let band = Rect { x: 0.0, y: 0.0, w: size.0, h: 64.0 * s };
+        (frame.rect(panel).and_then(|r| r.within(&band)).into_iter().collect(), frame.above(panel))
     }
 
     fn id_of(&self, ctl: Ctl) -> Option<Id> {

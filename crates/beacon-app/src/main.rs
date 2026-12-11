@@ -32,6 +32,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod agent;
+mod caption;
 mod config;
 mod ctl;
 mod effects;
@@ -380,6 +381,8 @@ struct Gfx {
     shell: Shell,
     /// The window the settings dialog is in, while it is open.
     settings: Option<SettingsWindow>,
+    /// Where the window's title bar and edges are, for the system.
+    caption: Arc<Mutex<caption::Regions>>,
 }
 
 /// The settings dialog's own window. It keeps its size whatever the
@@ -389,6 +392,7 @@ struct SettingsWindow {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     size: (u32, u32),
+    caption: Arc<Mutex<caption::Regions>>,
 }
 
 /// The size the settings window opens at, and the least it can be made.
@@ -500,26 +504,20 @@ fn edit_key(key: &Key) -> Option<EditKey> {
     }
 }
 
-/// Which edge or corner of a borderless window the pointer is on.
+/// Which edge or corner of a borderless window the pointer is on, for
+/// Beacon to resize the window from.
 fn resize_direction(pos: (f32, f32), size: (u32, u32), border: f32) -> Option<ResizeDirection> {
-    // macOS gives the window its own frame, which resizes it.
-    if cfg!(target_os = "macos") {
+    // macOS gives the window its own frame, which resizes it; Windows is
+    // told where the edges are, and resizes it itself: see `caption`.
+    if cfg!(any(target_os = "macos", windows)) {
         return None;
     }
-    let (w, h) = (size.0 as f32, size.1 as f32);
-    let (left, right) = (pos.0 < border, pos.0 >= w - border);
-    let (top, bottom) = (pos.1 < border, pos.1 >= h - border);
-    Some(match (left, right, top, bottom) {
-        (true, _, true, _) => ResizeDirection::NorthWest,
-        (_, true, true, _) => ResizeDirection::NorthEast,
-        (true, _, _, true) => ResizeDirection::SouthWest,
-        (_, true, _, true) => ResizeDirection::SouthEast,
-        (true, ..) => ResizeDirection::West,
-        (_, true, ..) => ResizeDirection::East,
-        (_, _, true, _) => ResizeDirection::North,
-        (_, _, _, true) => ResizeDirection::South,
-        _ => return None,
-    })
+    caption::edge_at(pos, (size.0 as f32, size.1 as f32), border)
+}
+
+/// How wide the edges of a borderless window are that resize it.
+fn border_width(window: &Window) -> f32 {
+    6.0 * window.scale_factor() as f32
 }
 
 fn resize_cursor(dir: ResizeDirection) -> CursorIcon {
@@ -694,6 +692,7 @@ impl App {
         watchdog::stage(watchdog::Stage::Drawing);
         let view = frame.texture.create_view(&Default::default());
         g.shell.render(&g.device, &g.queue, &mut g.renderer, &view, g.size, self.started.elapsed().as_secs_f32());
+        caption::update(&g.caption, g.shell.caption(border_width(&g.window)));
         watchdog::stage(watchdog::Stage::Showing);
         g.window.pre_present_notify();
         g.queue.present(frame);
@@ -755,6 +754,11 @@ impl App {
             Action::ScrollPageDown => g.shell.scroll_pages(1),
             Action::PrevPrompt => g.shell.scroll_prompts(-1),
             Action::NextPrompt => g.shell.scroll_prompts(1),
+            // Windows moves the window from its title bar itself, and
+            // handles a double click there: see `caption`. A click that
+            // reaches here came before the bar was told of, and starting a
+            // move from it could leave the window in the keyboard's move.
+            Action::DragWindow if cfg!(windows) => {}
             Action::DragWindow => {
                 let now = Instant::now();
                 if self.last_title_click.is_some_and(|t| now - t < Duration::from_millis(400)) {
@@ -937,6 +941,7 @@ impl ApplicationHandler<()> for App {
         }
         let window = Arc::new(el.create_window(attrs).unwrap());
         window.set_ime_allowed(true);
+        let caption = caption::install(&window);
         #[cfg(target_os = "macos")]
         macos::place_window_buttons(&window, shell::TITLE_BAR_HEIGHT as f64);
         let instance = wgpu::Instance::new(desc);
@@ -987,7 +992,7 @@ impl ApplicationHandler<()> for App {
             eprintln!("beacon: {problem}");
             shell.notify(&problem, true);
         }
-        self.gfx = Some(Gfx { window, surface, config, size: (size.width.max(1), size.height.max(1)), roomy, instance, adapter, device, queue, renderer, shell, settings: None });
+        self.gfx = Some(Gfx { window, surface, config, size: (size.width.max(1), size.height.max(1)), roomy, instance, adapter, device, queue, renderer, shell, settings: None, caption });
         // The window was created hidden: draw its first frame, then show
         // it, so it never appears as an empty white rectangle.
         self.draw();
@@ -1117,7 +1122,7 @@ impl App {
             WindowEvent::CursorMoved { position, .. } => {
                 let pos = (position.x as f32, position.y as f32);
                 g.shell.pointer = Some(pos);
-                let border = 6.0 * g.window.scale_factor() as f32;
+                let border = border_width(&g.window);
                 let dir = if g.window.is_maximized() { None } else { resize_direction(pos, g.size, border) };
                 let over_divider = g.shell.divider_hover().map(|d| if d == Dir::Right { CursorIcon::EwResize } else { CursorIcon::NsResize });
                 g.shell.mouse(beacon_vt::MouseAction::Motion, None, mod_bits(self.modifiers));
@@ -1131,7 +1136,7 @@ impl App {
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
                 let Some(pos) = g.shell.pointer else { return };
-                let border = 6.0 * g.window.scale_factor() as f32;
+                let border = border_width(&g.window);
                 if !g.window.is_maximized()
                     && let Some(dir) = resize_direction(pos, g.size, border)
                 {
@@ -1322,6 +1327,7 @@ impl App {
         };
         let view = frame.texture.create_view(&Default::default());
         g.shell.render_settings(&g.device, &g.queue, &mut g.renderer, &view, w.size);
+        caption::update(&w.caption, g.shell.settings_caption(border_width(&w.window)));
         w.window.pre_present_notify();
         g.queue.present(frame);
     }
@@ -1353,7 +1359,7 @@ impl App {
             WindowEvent::CursorMoved { position, .. } => {
                 let pos = (position.x as f32, position.y as f32);
                 g.shell.settings_at = Some(pos);
-                let border = 6.0 * w.window.scale_factor() as f32;
+                let border = border_width(&w.window);
                 let dir = if w.window.is_maximized() { None } else { resize_direction(pos, w.size, border) };
                 w.window.set_cursor(dir.map(resize_cursor).unwrap_or(CursorIcon::Default));
                 edits = g.shell.settings_drag();
@@ -1361,7 +1367,7 @@ impl App {
             WindowEvent::CursorLeft { .. } => g.shell.settings_at = None,
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
                 let Some(pos) = g.shell.settings_at else { return };
-                let border = 6.0 * w.window.scale_factor() as f32;
+                let border = border_width(&w.window);
                 if !w.window.is_maximized()
                     && let Some(dir) = resize_direction(pos, w.size, border)
                 {
@@ -1369,8 +1375,11 @@ impl App {
                     return;
                 }
                 // The band at the top moves the window, as a title bar would.
+                // Windows moves it from there itself: see `caption`.
                 if g.shell.settings_on_header() {
-                    let _ = w.window.drag_window();
+                    if !cfg!(windows) {
+                        let _ = w.window.drag_window();
+                    }
                     return;
                 }
                 edits = g.shell.settings_press();
@@ -1480,6 +1489,7 @@ fn settings_window(el: &ActiveEventLoop, g: &Gfx) -> Result<SettingsWindow, Stri
     }
     let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
     window.set_ime_allowed(true);
+    let caption = caption::install(&window);
     let surface = g.instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
     let caps = surface.get_capabilities(&g.adapter);
     // One renderer draws both windows, in the format of the first.
@@ -1497,7 +1507,7 @@ fn settings_window(el: &ActiveEventLoop, g: &Gfx) -> Result<SettingsWindow, Stri
         config.alpha_mode = wgpu::CompositeAlphaMode::Opaque;
     }
     surface.configure(&g.device, &config);
-    Ok(SettingsWindow { window, surface, config, size })
+    Ok(SettingsWindow { window, surface, config, size, caption })
 }
 
 fn flag(args: &[String], name: &str) -> Option<String> {

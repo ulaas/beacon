@@ -2330,6 +2330,31 @@ impl Shell {
         matches!((&self.settings, self.settings_at), (Some(st), Some(at)) if st.on_header(&self.settings_frame, at, self.scale))
     }
 
+    /// Where the window is moved from, as the last frame showed it: the
+    /// bar's empty stretch, where `action_at` finds `DragWindow`, unless
+    /// something takes the click first.
+    pub fn caption(&self, border: f32) -> crate::caption::Regions {
+        let mut regions = crate::caption::Regions { border, ..Default::default() };
+        if self.modal() {
+            return regions; // a scrim covers the bar
+        }
+        regions.caption.extend(self.frame.rect(ID_DRAG));
+        regions.above = self.frame.above(ID_DRAG);
+        regions.above.extend(self.notice_frame.hits().filter(|(id, _)| *id >= ID_NOTICE).map(|(_, r)| r));
+        regions.above.extend(self.find_frame.hits().map(|(_, r)| r));
+        regions
+    }
+
+    /// Where the settings window is moved from, as its last frame showed it.
+    pub fn settings_caption(&self, border: f32) -> crate::caption::Regions {
+        let mut regions = crate::caption::Regions { border, ..Default::default() };
+        if let Some(st) = &self.settings {
+            let size = (self.settings_size.0 as f32, self.settings_size.1 as f32);
+            (regions.caption, regions.above) = st.header(&self.settings_frame, size, self.scale);
+        }
+        regions
+    }
+
     /// Draw the dialog into a window of its own, `size` pixels large.
     pub fn render_settings(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, target: &wgpu::TextureView, size: (u32, u32)) {
         self.settings_size = size;

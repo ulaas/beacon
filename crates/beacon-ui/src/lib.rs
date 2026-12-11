@@ -284,6 +284,18 @@ impl Frame {
     pub fn rect(&self, id: Id) -> Option<Rect> {
         self.hits.iter().find(|(s, _)| *s == id).map(|(_, r)| *r)
     }
+
+    /// The interactive elements drawn over `id`, which a point on both
+    /// finds first. None if `id` is not in the frame.
+    pub fn above(&self, id: Id) -> Vec<Rect> {
+        let Some(at) = self.hits.iter().position(|(s, _)| *s == id) else { return Vec::new() };
+        self.hits[at + 1..].iter().map(|(_, r)| *r).collect()
+    }
+
+    /// Every interactive element, bottom first.
+    pub fn hits(&self) -> impl Iterator<Item = (Id, Rect)> + '_ {
+        self.hits.iter().copied()
+    }
 }
 
 fn build(tree: &mut TaffyTree<()>, el: &El, glyphs: &mut Glyphs) -> NodeId {
