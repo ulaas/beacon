@@ -3287,15 +3287,15 @@ impl Shell {
                     // The dot tells what the tab's shells are doing.
                     Status::Waiting => t.waiting,
                     Status::Busy => t.accent,
-                    Status::Idle => [t.text_dim[0], t.text_dim[1], t.text_dim[2], if active { 0.9 } else { 0.5 }],
+                    Status::Idle if active => t.text,
+                    Status::Idle => [t.text_dim[0], t.text_dim[1], t.text_dim[2], 0.5],
                 }))
-                .child(ui::text(tab.title(), 12.5 * s, if active { t.text } else { t.text_dim }).truncate());
+                .child(ui::text(tab.title(), 12.5 * s, if active { t.text } else { [t.text_dim[0], t.text_dim[1], t.text_dim[2], t.text_dim[3] * 0.65] }).truncate());
             if active || !compact {
                 el = el.child(ui::row().id(ID_TAB_CLOSE + i as Id).w(18.0 * s).h(18.0 * s).center().radius(4.0 * s).hover_bg(t.hover_strong).child(self.icon("\u{E8BB}", 8.0, t.text_dim)));
             }
-            if active {
-                el = el.bg(tab_bg);
-            }
+            // No tab has a background until the pointer is over it: the
+            // active one is told apart by its brighter title.
             el
         });
         let hidden = n - visible;
