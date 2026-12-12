@@ -729,8 +729,11 @@ impl App {
         let Some(g) = &mut self.gfx else { return };
         // What was typed into the palette, for actions that take it.
         let typed = g.shell.palette.as_ref().map(|p| p.input.text().to_string());
-        if action != Action::TogglePalette {
-            g.shell.palette = None; // running anything dismisses the palette
+        // Running anything dismisses the palette, but for what has to
+        // do with updating, where one command leads to the next: looking
+        // for a version, then updating to it, or reading about it first.
+        if !matches!(action, Action::TogglePalette | Action::CheckUpdates | Action::Update | Action::OpenRelease) {
+            g.shell.palette = None;
         }
         if action != Action::TabMenuPress {
             g.shell.close_tab_menu();

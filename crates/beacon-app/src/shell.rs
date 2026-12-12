@@ -73,6 +73,8 @@ const ID_MENU_CLOSE: Id = 25;
 const ID_MENU_COLOR: Id = 30;
 /// The band of every hue, to pick a colour of one's own from.
 const ID_MENU_HUE: Id = 26;
+/// The magnifying glass in the title bar, which opens the search.
+const ID_FIND_OPEN: Id = 27;
 
 /// The colours offered for a tab's dot, 0xRRGGBB: strong ones, which
 /// stand out on a dark title bar and on a light one.
@@ -1314,6 +1316,13 @@ impl Shell {
     fn checked(&mut self, found: Result<Option<crate::update::Release>, String>, asked: bool) {
         self.updating = false;
         match found {
+            // Asked for from the palette, which is still open: on to
+            // the question of updating, with no need to open it again.
+            Ok(Some(release)) if asked && self.palette.as_ref().is_some_and(|p| p.mode == Mode::Commands) => {
+                self.notify(&format!("Beacon {} is out.", release.version), false);
+                self.update = Some(release);
+                self.prompt_update();
+            }
             Ok(Some(release)) => {
                 let palette = self.hints.get(&Action::TogglePalette).cloned().unwrap_or_else(|| "the command palette".into());
                 self.notify(&format!("Beacon {} is out. To update: {palette}, then \u{201c}Update Beacon\u{201d}.", release.version), false);
@@ -1370,7 +1379,6 @@ impl Shell {
     }
 
     pub fn open_release(&mut self) {
-        self.palette = None;
         let page = self.update.as_ref().map_or_else(|| format!("https://github.com/{}/releases/latest", crate::update::REPO), |r| r.page.clone());
         if let Err(e) = open_with_system(&page) {
             self.notify(&format!("Could not open {page}: {e}"), true);
@@ -3397,6 +3405,7 @@ impl Shell {
         }
         match &self.update {
             Some(release) => more.push((format!("Update Beacon to {}\u{2026}", release.version), Action::Update)),
+            None if self.updating => more.push(("Update Beacon: looking for a newer version\u{2026}".into(), Action::Update)),
             None => more.push(("Update Beacon: look for a newer version".into(), Action::Update)),
         }
         more.push(("Check for updates".into(), Action::CheckUpdates));
@@ -3525,6 +3534,7 @@ impl Shell {
         Some(match self.frame.hit(x, y)? {
             ID_NEW_TAB => Action::NewTab,
             ID_SETTINGS => Action::ToggleSettings,
+            ID_FIND_OPEN => Action::Find,
             ID_SESSIONS => Action::Sessions,
             ID_AGENT_NEW => Action::NewAgent,
             ID_REVIEW_OPEN => Action::Review,
@@ -3558,7 +3568,7 @@ impl Shell {
         let session = self.session_name().map(|name| name.chars().take(24).collect::<String>());
         let chip_w = session.as_ref().map_or(0.0, |name| (48.0 + 7.5 * name.chars().count() as f32) * s);
         let (buttons_left, buttons_right) = SYSTEM_BUTTONS;
-        let mut avail = self.size.0 as f32 - (290.0 - 3.0 * 46.0 + buttons_left + buttons_right) * s - chip_w;
+        let mut avail = self.size.0 as f32 - (336.0 - 3.0 * 46.0 + buttons_left + buttons_right) * s - chip_w;
         let compact = avail / (n.max(1) as f32) < 110.0 * s;
         // The active tab keeps room for some of its title and its close button.
         let active_extra = if compact { 52.0 * s } else { 0.0 };
@@ -3619,6 +3629,7 @@ impl Shell {
             .child(ui::spacer().min_w(48.0 * s).fill_h().id(ID_DRAG))
             .children(session.map(|name| ui::row().id(ID_SESSIONS).h(28.0 * s).pad(10.0 * s, 0.0).gap(8.0 * s).radius(7.0 * s).hover_bg(t.hover).child(self.icon("\u{E7C4}", 11.0, t.text_dim)).child(ui::text(name, 12.0 * s, t.text_dim)).children((!self.calling.is_empty()).then(|| El::default().w(7.0 * s).h(7.0 * s).radius(3.5 * s).bg(t.waiting)))))
             .child(El::default().w(if chip_w > 0.0 { 6.0 * s } else { 0.0 }))
+            .child(window_button(ID_FIND_OPEN, "\u{E721}", t.hover))
             .child(window_button(ID_SETTINGS, "\u{E713}", t.hover));
         if buttons_right > 0.0 {
             title_bar = title_bar
@@ -4481,6 +4492,30 @@ mod tests {
         // A tab that is gone takes nothing, and nothing breaks.
         shell.name_tab(999, "nobody");
         shell.color_tab(999, Some(1));
+    }
+
+    #[test]
+    fn a_check_asked_for_from_the_palette_goes_on_to_the_update() {
+        let config = crate::config::Config { shell: crate::testing::SHELL.into(), ..Default::default() };
+        let mut shell = super::Shell::new(&config, 1.0, std::sync::Arc::new(|| {}));
+        let release = || crate::update::Release { version: crate::update::Version::parse("99.0.0").unwrap(), page: String::new(), assets: Vec::new() };
+        // The palette was left open by the command: the question follows.
+        shell.toggle_palette();
+        shell.checked(Ok(Some(release())), true);
+        assert!(shell.palette.as_ref().is_some_and(|p| p.mode == super::Mode::Update));
+        // Nothing newer: the palette stays as it was.
+        shell.palette = None;
+        shell.toggle_palette();
+        shell.update = None;
+        shell.checked(Ok(None), true);
+        assert!(shell.palette.as_ref().is_some_and(|p| p.mode == super::Mode::Commands));
+        // A check of Beacon's own opens nothing, nor does one that
+        // ends after the palette was put away.
+        shell.checked(Ok(Some(release())), false);
+        assert!(shell.palette.as_ref().is_some_and(|p| p.mode == super::Mode::Commands));
+        shell.palette = None;
+        shell.checked(Ok(Some(release())), true);
+        assert!(shell.palette.is_none());
     }
 
     #[test]
