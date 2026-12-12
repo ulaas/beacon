@@ -144,6 +144,9 @@ pub struct Glyphs {
     pub metrics: CellMetrics,
     cells: HashMap<CellKey, Vec<GlyphQuad>>,
     runs: HashMap<RunKey, Run>,
+    /// How far down a run of each font, size and weight is moved to sit
+    /// in the middle of its line: see `lift`.
+    lifts: HashMap<(Font, u32, bool), f32>,
     rasters: HashMap<CacheKey, Option<Raster>>,
     curly: Option<GlyphQuad>,
     pixels: Vec<u8>,
@@ -191,6 +194,7 @@ impl Glyphs {
             metrics: CellMetrics { w: w.round(), h: cell_h, baseline: baseline.round(), line: (font_px / 14.0).round().max(1.0) },
             cells: HashMap::new(),
             runs: HashMap::new(),
+            lifts: HashMap::new(),
             rasters: HashMap::new(),
             curly: None,
             pixels: vec![0; (ATLAS_SIZE * ATLAS_SIZE * 4) as usize],
@@ -234,6 +238,7 @@ impl Glyphs {
             self.subpixel = on;
             self.cells.clear();
             self.runs.clear();
+            self.lifts.clear();
             self.rasters.clear();
             self.curly = None;
             self.pixels.fill(0);
@@ -409,10 +414,37 @@ impl Glyphs {
         let key = RunKey { text: text.to_string(), font, px_bits: px.to_bits(), bold };
         if !self.runs.contains_key(&key) {
             let height = (px * 1.35).round();
-            let (quads, width) = self.shape_raster(text, font, bold, false, px, height, None);
+            let (mut quads, width) = self.shape_raster(text, font, bold, false, px, height, None);
+            // An icon is centred by what it draws, text by its letters.
+            let lift = if font == Font::Icons { centring(&quads, height) } else { self.lift(font, px, bold, height) };
+            for q in &mut quads {
+                q.dy += lift;
+            }
             self.runs.insert(RunKey { text: text.to_string(), font, px_bits: px.to_bits(), bold }, Run { quads, width: width.ceil(), height });
         }
         &self.runs[&key]
+    }
+
+    /// How far down to move text of this font so that its letters sit in
+    /// the middle of the line: the middle falls between that of a
+    /// capital and that of a small letter, so neither looks off beside
+    /// an icon or a dot centred on the same row. A font's own line has
+    /// more room above, for accents, and text left there looks low.
+    fn lift(&mut self, font: Font, px: f32, bold: bool, height: f32) -> f32 {
+        let key = (font, px.to_bits(), bold);
+        if let Some(lift) = self.lifts.get(&key) {
+            return *lift;
+        }
+        let letters = self.shape_raster("Hx", font, bold, false, px, height, None).0;
+        let lift = if letters.is_empty() {
+            0.0
+        } else {
+            let top = letters.iter().map(|q| q.dy).sum::<f32>() / letters.len() as f32;
+            let bottom = letters.iter().map(|q| q.dy + q.h).fold(f32::MIN, f32::max);
+            ((height - top - bottom) / 2.0).round()
+        };
+        self.lifts.insert(key, lift);
+        lift
     }
 
     /// Size in pixels of a single-line UI text run.
@@ -442,9 +474,43 @@ impl Glyphs {
     }
 }
 
+/// How far down, in whole pixels, to move these quads so that what they
+/// draw is in the middle of a line of this height.
+fn centring(quads: &[GlyphQuad], height: f32) -> f32 {
+    let top = quads.iter().map(|q| q.dy).fold(f32::MAX, f32::min);
+    let bottom = quads.iter().map(|q| q.dy + q.h).fold(f32::MIN, f32::max);
+    if top > bottom { 0.0 } else { ((height - top - bottom) / 2.0).round() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::han_locale;
+
+    #[test]
+    fn letters_and_icons_sit_in_the_middle_of_their_line() {
+        use super::*;
+        // The middle of what a run draws, and the middle of its line.
+        fn middles(g: &mut Glyphs, text: &str, font: Font, px: f32) -> Option<(f32, f32)> {
+            let r = g.run(text, font, px, false);
+            let top = r.quads.iter().map(|q| q.dy).fold(f32::MAX, f32::min);
+            let bottom = r.quads.iter().map(|q| q.dy + q.h).fold(f32::MIN, f32::max);
+            // No font to draw with leaves nothing to place.
+            (top <= bottom).then_some(((top + bottom) / 2.0, r.height / 2.0))
+        }
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
+            let mut g = Glyphs::new(14.0, Fonts::platform_default());
+            for px in [8.0, 10.0] {
+                if let Some((ink, line)) = middles(&mut g, "\u{E8BB}", Font::Icons, px * scale) {
+                    assert!((ink - line).abs() <= 0.5, "icon at {scale}: {ink} in a line with its middle at {line}");
+                }
+            }
+            for font in [Font::Ui, Font::Mono] {
+                if let (Some((capital, line)), Some((small, _))) = (middles(&mut g, "H", font, 12.5 * scale), middles(&mut g, "x", font, 12.5 * scale)) {
+                    assert!(capital - 0.5 <= line && line <= small + 0.5, "{font:?} at {scale}: a line's middle at {line}, a capital's at {capital}, a small letter's at {small}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn locales_reduce_to_the_names_the_fallback_list_knows() {
