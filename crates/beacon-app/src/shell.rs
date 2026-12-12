@@ -65,6 +65,16 @@ const ID_PALETTE_ITEM: Id = 3_000_000;
 const ID_NOTICE: Id = 4_000_000;
 const ID_SESSION_RENAME: Id = 8_000_000;
 const ID_SESSION_END: Id = 9_000_000;
+const ID_MENU: Id = 22;
+const ID_MENU_RENAME: Id = 23;
+const ID_MENU_AUTO: Id = 24;
+const ID_MENU_CLOSE: Id = 25;
+/// The swatch for no colour, then one for each of `TAB_COLORS`.
+const ID_MENU_COLOR: Id = 30;
+
+/// The colours a tab's dot can be given: what each is called, and its
+/// place among the theme's sixteen, so that it goes with the theme.
+const TAB_COLORS: [(&str, usize); 6] = [("red", 1), ("yellow", 3), ("green", 2), ("cyan", 6), ("blue", 4), ("magenta", 5)];
 
 /// A message shown in a corner of the window for a while.
 struct Notice {
@@ -226,6 +236,18 @@ pub enum Action {
     StartLayout(usize),
     /// Go to a session where a shell is waiting for the user.
     GoWaiting,
+    /// Ask for a name for the tab in view, or for the tab of this number.
+    RenameTab,
+    RenameTabNumbered(usize),
+    /// Give the tab asked about the name typed in the prompt.
+    ApplyTabName,
+    /// Let the tab of this number go by what runs in it again.
+    AutoTabName(usize),
+    /// Give the dot of the tab of this number a colour, by its place
+    /// among the tab colours, or the one it has by itself.
+    ColorTab(usize, Option<u8>),
+    /// Put away the menu of a tab.
+    CloseTabMenu,
 }
 
 /// What a thread working on an agent's repository says when it is done.
@@ -349,6 +371,11 @@ struct SavedTab {
     focus: u64,
     /// Leaves are the daemon's pane ids.
     shape: Shape,
+    /// The name and the colour the user gave the tab, if any.
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    color: Option<u8>,
 }
 
 impl Session {
@@ -554,9 +581,18 @@ pub struct Tab {
     /// Whether the focused pane fills the tab, hiding the others.
     zoomed: bool,
     number: usize,
+    /// The name the user gave the tab; empty while it goes by what
+    /// runs in it.
+    name: String,
+    /// The colour the user gave its dot, by its place in `TAB_COLORS`.
+    color: Option<u8>,
 }
 
 impl Tab {
+    fn new(tree: Tree<PaneState>, focus: PaneId, number: usize) -> Self {
+        Tab { tree, focus, zoomed: false, number, name: String::new(), color: None }
+    }
+
     fn session(&self) -> Option<&Session> {
         self.tree.get(self.focus).map(|p| &p.session)
     }
@@ -579,6 +615,14 @@ impl Tab {
     }
 
     fn title(&self) -> String {
+        if !self.name.is_empty() {
+            return self.name.clone();
+        }
+        self.auto_title()
+    }
+
+    /// What the tab is called when the user has not named it.
+    fn auto_title(&self) -> String {
         // An agent's tab goes by the agent's name.
         if let Some(label) = self.session().map(|s| &s.label).filter(|l| !l.is_empty()) {
             return label.clone();
@@ -622,6 +666,8 @@ enum Mode {
     Update,
     /// The session the tab in view should move to.
     MoveTab,
+    /// A name for a tab.
+    RenameTab,
 }
 
 struct Entry {
@@ -752,6 +798,12 @@ pub struct Shell {
     sessions: Vec<beacon_mux::SessionInfo>,
     /// The session a new name is being asked for; empty for this window's.
     renaming: String,
+    /// The tab a name is being asked for, by its number.
+    naming: usize,
+    /// The menu of a tab, after a right click on it: the tab's number,
+    /// and where the menu's corner is.
+    tab_menu: Option<(usize, (f32, f32))>,
+    menu_frame: Frame,
     /// Daemons of earlier versions that still run, by their pipes.
     older: Vec<String>,
     /// A newer release, when a check found one.
@@ -874,6 +926,9 @@ impl Shell {
             frame: Frame::default(),
             overlay_frame: Frame::default(),
             find_frame: Frame::default(),
+            naming: 0,
+            tab_menu: None,
+            menu_frame: Frame::default(),
             link: None,
             pointer: None,
             pane_rect: ui::Rect::default(),
@@ -1062,7 +1117,7 @@ impl Shell {
                 mux.attach(info.id);
                 session.label = info.label.clone();
                 session.cwd = info.cwd.clone();
-                self.tabs.push(Tab { tree: Tree::new(self.next_pane, PaneState::new(session)), focus: self.next_pane, zoomed: false, number: self.next_number });
+                self.tabs.push(Tab::new(Tree::new(self.next_pane, PaneState::new(session)), self.next_pane, self.next_number));
                 self.next_pane += 1;
                 self.next_number += 1;
             }
@@ -1099,14 +1154,14 @@ impl Shell {
                 });
                 if let Some(tree) = tree {
                     let focus = focus.or(tree.first()).unwrap_or(0);
-                    self.tabs.push(Tab { tree, focus, zoomed: false, number: tab.number });
+                    self.tabs.push(Tab { name: tab.name, color: tab.color.filter(|c| (*c as usize) < TAB_COLORS.len()), ..Tab::new(tree, focus, tab.number) });
                 }
             }
             active = saved.active;
         }
         for info in alive.clone() {
             if let Some((id, pane)) = adopt(info.id, &mut alive) {
-                self.tabs.push(Tab { tree: Tree::new(id, pane), focus: id, zoomed: false, number: self.next_number });
+                self.tabs.push(Tab::new(Tree::new(id, pane), id, self.next_number));
                 self.next_number += 1;
             }
         }
@@ -1357,7 +1412,7 @@ impl Shell {
                 continue;
             }
             let Some((id, pane)) = self.spawn_pane_in(tab.command.as_deref(), place.as_deref(), "") else { continue };
-            self.tabs.push(Tab { tree: Tree::new(id, pane), focus: id, zoomed: false, number: self.next_number });
+            self.tabs.push(Tab::new(Tree::new(id, pane), id, self.next_number));
             self.next_number += 1;
         }
         self.active = before.min(self.tabs.len().saturating_sub(1));
@@ -1575,7 +1630,7 @@ impl Shell {
                 mux.attach(*pane);
                 session.label = label.clone();
                 self.sidebar |= !label.is_empty(); // an agent arrived: show the list
-                self.tabs.push(Tab { tree: Tree::new(self.next_pane, PaneState::new(session)), focus: self.next_pane, zoomed: false, number: self.next_number });
+                self.tabs.push(Tab::new(Tree::new(self.next_pane, PaneState::new(session)), self.next_pane, self.next_number));
                 self.next_pane += 1;
                 self.next_number += 1;
                 continue;
@@ -1619,7 +1674,7 @@ impl Shell {
             .filter_map(|tab| {
                 let shape = tab.tree.shape(|_, pane| pane.session.remote_id())?;
                 let focus = tab.session().and_then(|s| s.remote_id()).unwrap_or(0);
-                Some(SavedTab { number: tab.number, focus, shape })
+                Some(SavedTab { number: tab.number, focus, shape, name: tab.name.clone(), color: tab.color })
             })
             .collect();
         let Ok(bytes) = serde_json::to_vec(&SavedLayout { active: self.active, tabs }) else { return };
@@ -1629,9 +1684,128 @@ impl Shell {
         }
     }
 
+    // ---------------------------------------------------------- tab menu
+
+    fn tab_numbered(&self, number: usize) -> Option<usize> {
+        self.tabs.iter().position(|t| t.number == number)
+    }
+
+    /// A right click: show the menu of the tab under the pointer. True
+    /// when the click was for the menu, to show it or to put it away.
+    pub fn tab_menu_at_pointer(&mut self) -> bool {
+        let was = self.close_tab_menu();
+        if self.modal() {
+            return was;
+        }
+        let Some((x, y)) = self.pointer else { return was };
+        let index = match self.frame.hit(x, y) {
+            Some(id) if (ID_TAB_CLOSE..ID_PALETTE_ITEM).contains(&id) => id - ID_TAB_CLOSE,
+            Some(id) if (ID_TAB..ID_TAB_CLOSE).contains(&id) => id - ID_TAB,
+            _ => return was,
+        };
+        let Some(tab) = self.tabs.get(index as usize) else { return was };
+        self.tab_menu = Some((tab.number, (x, y)));
+        true
+    }
+
+    /// Show the menu of the tab at `index` as a right click in its
+    /// middle would, for a snapshot.
+    pub fn show_tab_menu(&mut self, index: usize) {
+        if let Some(r) = self.frame.rect(ID_TAB + index as Id) {
+            let pointer = self.pointer.replace((r.x + r.w / 2.0, r.y + r.h / 2.0));
+            self.tab_menu_at_pointer();
+            self.pointer = pointer;
+        }
+    }
+
+    /// Put the menu of a tab away; true if it was showing.
+    pub fn close_tab_menu(&mut self) -> bool {
+        self.tab_menu.take().is_some()
+    }
+
+    /// Ask for a name for the tab of this number, or the one in view.
+    pub fn prompt_tab_name(&mut self, number: Option<usize>) {
+        let Some(tab) = number.map_or(self.tabs.get(self.active), |n| self.tabs.iter().find(|t| t.number == n)) else { return };
+        self.naming = tab.number;
+        let mut palette = Palette { mode: Mode::RenameTab, ..Palette::default() };
+        palette.input.insert(&tab.name);
+        self.close_settings_inside();
+        self.review = None;
+        self.palette = Some(palette);
+    }
+
+    /// Give the tab asked about the name `to`; an empty one lets it go
+    /// by what runs in it.
+    pub fn apply_tab_name(&mut self, to: &str) {
+        self.name_tab(self.naming, to);
+    }
+
+    pub fn name_tab(&mut self, number: usize, to: &str) {
+        if let Some(index) = self.tab_numbered(number) {
+            self.tabs[index].name = to.trim().chars().filter(|c| !c.is_control()).take(80).collect();
+            self.save_layout();
+        }
+    }
+
+    pub fn color_tab(&mut self, number: usize, color: Option<u8>) {
+        if let Some(index) = self.tab_numbered(number) {
+            self.tabs[index].color = color.filter(|c| (*c as usize) < TAB_COLORS.len());
+            self.save_layout();
+        }
+    }
+
+    /// The colour at this place among the tab colours, as the theme has
+    /// it: the brighter of its two forms on a dark theme.
+    fn tab_color(&self, color: u8) -> ui::Color {
+        let place = TAB_COLORS[color as usize % TAB_COLORS.len()].1;
+        ui::rgb(self.theme.palette[if self.theme.light { place } else { place + 8 }])
+    }
+
+    /// The menu of a tab, at the pointer.
+    fn menu_tree(&self) -> Option<El> {
+        let (number, (x, y)) = self.tab_menu?;
+        let tab = self.tabs.iter().find(|t| t.number == number)?;
+        let (s, t) = (self.scale, &self.theme);
+        let width = 216.0 * s;
+        let inner = width - 12.0 * s;
+        let item = |id: Id, label: &str, hint: &str| {
+            let mut row = ui::row().id(id).w(inner).h(30.0 * s).pad(10.0 * s, 0.0).gap(10.0 * s).radius(6.0 * s).hover_bg(t.hover).child(ui::text(label, 12.5 * s, t.text).truncate()).child(ui::spacer());
+            if !hint.is_empty() {
+                row = row.child(ui::text(hint, 11.0 * s, t.text_dim));
+            }
+            row
+        };
+        let line = || ui::col().w(inner).pad(4.0 * s, 4.0 * s).child(El::default().h(1.0).bg(t.panel_border));
+        let swatch = |color: Option<u8>| {
+            let dot = El::default().w(12.0 * s).h(12.0 * s).radius(6.0 * s);
+            let dot = match color {
+                Some(c) => dot.bg(self.tab_color(c)),
+                None => dot.border((1.5 * s).max(1.0), t.text_dim),
+            };
+            let mut el = ui::row().id(ID_MENU_COLOR + color.map_or(0, |c| c as Id + 1)).w(26.0 * s).h(26.0 * s).center().radius(6.0 * s).hover_bg(t.hover_strong).child(dot);
+            if tab.color == color {
+                el = el.bg(t.selected);
+            }
+            el
+        };
+        let mut panel = ui::col().id(ID_MENU).w(width).pad(6.0 * s, 6.0 * s).gap(1.0 * s).bg(t.panel).radius(9.0 * s).border(1.0, t.panel_border);
+        panel = panel.child(item(ID_MENU_RENAME, "Rename tab\u{2026}", self.hints.get(&Action::RenameTab).map_or("", String::as_str)));
+        if !tab.name.is_empty() {
+            panel = panel.child(item(ID_MENU_AUTO, "Use the automatic name", ""));
+        }
+        panel = panel
+            .child(line())
+            .child(ui::row().w(inner).h(32.0 * s).pad(4.0 * s, 0.0).gap(3.0 * s).child(swatch(None)).children((0..TAB_COLORS.len() as u8).map(|c| swatch(Some(c)))))
+            .child(line())
+            .child(item(ID_MENU_CLOSE, "Close tab", ""));
+        // The menu floats from a point: what it is hung on has no height,
+        // and the menu's width, so that their left edges are in line.
+        Some(ui::col().child(El::default().h(y)).child(ui::row().child(El::default().w(x)).child(El::default().w(width).h(0.0).popup(panel))))
+    }
+
     pub fn new_tab(&mut self, cmd: Option<&str>) {
         let Some((id, pane)) = self.spawn_pane(cmd) else { return };
-        self.tabs.push(Tab { tree: Tree::new(id, pane), focus: id, zoomed: false, number: self.next_number });
+        self.tabs.push(Tab::new(Tree::new(id, pane), id, self.next_number));
         self.next_number += 1;
         self.active = self.tabs.len() - 1;
     }
@@ -2335,8 +2509,8 @@ impl Shell {
     /// something takes the click first.
     pub fn caption(&self, border: f32) -> crate::caption::Regions {
         let mut regions = crate::caption::Regions { border, ..Default::default() };
-        if self.modal() {
-            return regions; // a scrim covers the bar
+        if self.modal() || self.tab_menu.is_some() {
+            return regions; // a scrim covers the bar, or a click there puts the menu away
         }
         regions.caption.extend(self.frame.rect(ID_DRAG));
         regions.above = self.frame.above(ID_DRAG);
@@ -2493,7 +2667,7 @@ impl Shell {
         };
         let command = self.config.agent.command.clone();
         let Some((id, pane)) = self.spawn_pane_in(Some(&command), Some(&place.path), name) else { return };
-        self.tabs.push(Tab { tree: Tree::new(id, pane), focus: id, zoomed: false, number: self.next_number });
+        self.tabs.push(Tab::new(Tree::new(id, pane), id, self.next_number));
         self.next_number += 1;
         self.active = self.tabs.len() - 1;
         self.sidebar = true;
@@ -2873,7 +3047,7 @@ impl Shell {
                 let repo = repo.clone();
                 self.review = None;
                 if let Some((id, pane)) = self.spawn_pane_in(None, Some(&repo), "") {
-                    self.tabs.push(Tab { tree: Tree::new(id, pane), focus: id, zoomed: false, number: self.next_number });
+                    self.tabs.push(Tab::new(Tree::new(id, pane), id, self.next_number));
                     self.next_number += 1;
                     self.active = self.tabs.len() - 1;
                 }
@@ -3087,6 +3261,8 @@ impl Shell {
             Mode::Agent => return one(format!("Start agent \u{201c}{name}\u{201d} in its own worktree"), Action::StartAgent),
             Mode::Rename => return one(format!("Rename session {} to \u{201c}{name}\u{201d}", self.renamed()), Action::ApplyRename),
             Mode::MoveTab => return self.move_entries(query),
+            Mode::RenameTab if name.is_empty() => return vec![Entry { detail: String::new(), session: None, dot: None, label: "Use the automatic name".into(), hint: "Enter".into(), action: Action::AutoTabName(self.naming) }],
+            Mode::RenameTab => return one(format!("Name the tab \u{201c}{name}\u{201d}"), Action::ApplyTabName),
             Mode::Older => {
                 let entry = |label: &str, action| Entry { detail: String::new(), session: None, dot: None, label: label.into(), hint: String::new(), action };
                 return vec![entry("Leave them running", Action::TogglePalette), entry("End them; windows of the earlier version lose their shells", Action::ConfirmEndOlder)];
@@ -3143,6 +3319,7 @@ impl Shell {
             ("Sessions\u{2026}", Action::Sessions),
             ("New session", Action::NewSession),
             ("Rename session\u{2026}", Action::RenameSession),
+            ("Rename tab\u{2026}", Action::RenameTab),
             (if self.sidebar { "Hide agents" } else { "Show agents" }, Action::ToggleSidebar),
             ("Quit Beacon", Action::CloseWindow),
         ];
@@ -3246,6 +3423,17 @@ impl Shell {
         if let Some(id) = self.notice_frame.hit(x, y).filter(|id| *id >= ID_NOTICE) {
             return Some(Action::DismissNotice((id - ID_NOTICE) as usize));
         }
+        // The menu of a tab takes the click: on one of its rows, or
+        // anywhere else, which puts it away.
+        if let Some((number, _)) = self.tab_menu {
+            return Some(match self.menu_frame.hit(x, y) {
+                Some(ID_MENU_RENAME) => Action::RenameTabNumbered(number),
+                Some(ID_MENU_AUTO) => Action::AutoTabName(number),
+                Some(ID_MENU_CLOSE) => self.tab_numbered(number).map_or(Action::CloseTabMenu, Action::CloseTab),
+                Some(id) if (ID_MENU_COLOR..=ID_MENU_COLOR + TAB_COLORS.len() as Id).contains(&id) => Action::ColorTab(number, (id - ID_MENU_COLOR).checked_sub(1).map(|c| c as u8)),
+                _ => Action::CloseTabMenu,
+            });
+        }
         if let Some(p) = &self.palette {
             return match self.overlay_frame.hit(x, y)? {
                 ID_SCRIM => Some(Action::TogglePalette),
@@ -3335,13 +3523,21 @@ impl Shell {
                 .gap(if compact { 6.0 * s } else { 10.0 * s })
                 .radius(7.0 * s)
                 .hover_bg(if active { tab_bg } else { t.hover })
-                .child(El::default().w(6.0 * s).h(6.0 * s).radius(3.0 * s).bg(match tab.status() {
-                    // The dot tells what the tab's shells are doing.
-                    Status::Waiting => t.waiting,
-                    Status::Busy => t.accent,
-                    Status::Idle if active => t.text,
-                    Status::Idle => [t.text_dim[0], t.text_dim[1], t.text_dim[2], 0.5],
-                }))
+                .child(match (tab.status(), tab.color) {
+                    // The dot tells what the tab's shells are doing. One
+                    // the user gave a colour keeps it, and is larger, with
+                    // a ring around it while a shell waits for the user.
+                    (status, Some(color)) => {
+                        let dot = El::default().w(8.0 * s).h(8.0 * s).radius(4.0 * s).bg(self.tab_color(color));
+                        if status == Status::Waiting { ui::row().w(14.0 * s).h(14.0 * s).center().radius(7.0 * s).border((1.5 * s).max(1.0), t.waiting).child(dot) } else { dot }
+                    }
+                    (status, None) => El::default().w(6.0 * s).h(6.0 * s).radius(3.0 * s).bg(match status {
+                        Status::Waiting => t.waiting,
+                        Status::Busy => t.accent,
+                        Status::Idle if active => t.text,
+                        Status::Idle => [t.text_dim[0], t.text_dim[1], t.text_dim[2], 0.5],
+                    }),
+                })
                 .child(ui::text(tab.title(), 12.5 * s, if active { t.text } else { [t.text_dim[0], t.text_dim[1], t.text_dim[2], t.text_dim[3] * 0.65] }).truncate());
             if active || !compact {
                 el = el.child(ui::row().id(ID_TAB_CLOSE + i as Id).w(18.0 * s).h(18.0 * s).center().radius(4.0 * s).hover_bg(t.hover_strong).child(self.icon("\u{E8BB}", 8.0, t.text_dim)));
@@ -3442,6 +3638,7 @@ impl Shell {
                     Mode::Older => "End the shells an earlier version of Beacon left running?",
                     Mode::Update => "Update Beacon?",
                     Mode::MoveTab => "Move this tab to a session, or type a name for a new one",
+                    Mode::RenameTab => "The tab\u{2019}s name; none for the automatic one",
                     Mode::Commands => "Type a command",
                 },
                 14.0 * s,
@@ -3504,6 +3701,7 @@ impl Shell {
                     Mode::Rename => "Shells and tabs stay as they are",
                     Mode::Sessions | Mode::Commands | Mode::End(_) | Mode::Merge(_) | Mode::Remove(_) | Mode::Stuck(_) | Mode::Older | Mode::Update => "Nothing matches",
                     Mode::MoveTab => "Type a name to move the tab to a new session",
+                    Mode::RenameTab => "Nothing matches",
                 },
                 13.0 * s,
                 t.text_dim,
@@ -3544,7 +3742,10 @@ impl Shell {
         // 1. Chrome and, above it, the palette: layout, paint, hit maps.
         let tree = self.chrome_tree();
         self.chrome.clear();
-        let chrome_pointer = if self.modal() { None } else { self.pointer };
+        if self.tab_menu.is_some_and(|(number, _)| self.tab_numbered(number).is_none() || self.modal()) {
+            self.tab_menu = None; // its tab is gone, or a panel came up over it
+        }
+        let chrome_pointer = if self.modal() || self.tab_menu.is_some() { None } else { self.pointer };
         self.frame = ui::render(&tree, window, chrome_pointer, &mut self.painter.glyphs, &mut self.chrome);
         let area = self.frame.slot(ID_PANE).unwrap_or_default();
         self.overlay.clear();
@@ -3681,6 +3882,10 @@ impl Shell {
                 let tree = st.tree(&settings_cx!(self));
                 self.settings_frame = ui::render(&tree, window, self.pointer, &mut self.painter.glyphs, &mut self.overlay);
             }
+        }
+        self.menu_frame = Frame::default();
+        if let Some(tree) = self.menu_tree() {
+            self.menu_frame = ui::render(&tree, window, self.pointer, &mut self.painter.glyphs, &mut self.overlay);
         }
         self.notice_frame = Frame::default();
         if !self.notices.is_empty() {
@@ -4172,6 +4377,59 @@ mod tests {
         assert_eq!((shell.finding(), bar(&shell).as_deref()), (true, Some("abc")));
         shell.find_key(super::EditKey::Escape, false);
         assert_eq!(bar(&shell), None);
+    }
+
+    #[test]
+    fn a_tab_takes_a_name_and_a_colour_and_gives_them_up() {
+        let config = crate::config::Config { shell: crate::testing::SHELL.into(), ..Default::default() };
+        let mut shell = super::Shell::new(&config, 1.0, std::sync::Arc::new(|| {}));
+        shell.new_tab(None);
+        shell.new_tab(None);
+        let (first, second) = (shell.tabs[0].number, shell.tabs[1].number);
+        let auto = shell.tabs[0].title();
+
+        // Asked from the menu of a tab that is not the one in view.
+        shell.prompt_tab_name(Some(first));
+        shell.text("  build ");
+        assert_eq!(shell.palette_key(super::EditKey::Enter), Some(super::Action::ApplyTabName));
+        shell.apply_tab_name("  build ");
+        shell.palette = None;
+        assert_eq!((shell.tabs[0].title().as_str(), shell.tabs[1].name.as_str()), ("build", ""));
+
+        // The prompt starts from the name there is; emptied, it offers
+        // the automatic one.
+        shell.prompt_tab_name(Some(first));
+        assert_eq!(shell.palette.as_ref().unwrap().input.text(), "build");
+        for _ in 0..5 {
+            shell.palette_key(super::EditKey::Backspace);
+        }
+        assert_eq!(shell.palette_key(super::EditKey::Enter), Some(super::Action::AutoTabName(first)));
+        shell.name_tab(first, "");
+        shell.palette = None;
+        assert_eq!(shell.tabs[0].title(), auto);
+
+        // Without a number it is the tab in view that is asked about.
+        shell.prompt_tab_name(None);
+        shell.apply_tab_name("logs");
+        assert_eq!(shell.tabs[1].title(), "logs");
+
+        shell.color_tab(second, Some(2));
+        assert_eq!((shell.tabs[0].color, shell.tabs[1].color), (None, Some(2)));
+        shell.color_tab(second, Some(200));
+        assert_eq!(shell.tabs[1].color, None, "a colour there is not is no colour");
+        shell.color_tab(second, Some(4));
+        shell.color_tab(second, None);
+        assert_eq!(shell.tabs[1].color, None);
+
+        // A tab that is gone takes nothing, and nothing breaks.
+        shell.name_tab(999, "nobody");
+        shell.color_tab(999, Some(1));
+    }
+
+    #[test]
+    fn a_layout_saved_before_tabs_had_names_is_still_read() {
+        let old: super::SavedLayout = serde_json::from_str(r#"{"active":0,"tabs":[{"number":3,"focus":7,"shape":{"Leaf":7}}]}"#).unwrap();
+        assert_eq!((old.tabs[0].number, old.tabs[0].name.as_str(), old.tabs[0].color), (3, "", None));
     }
 
     #[test]

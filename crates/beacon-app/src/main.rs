@@ -266,6 +266,18 @@ fn snapshot(a: SnapshotArgs) {
         shell.mouse(beacon_vt::MouseAction::Motion, None, beacon_vt::mods::CTRL);
         println!("link: {}", shell.over_link());
     }
+    // A name and a colour for the tab in view, and the menu of a tab.
+    let number = shell.tabs.get(shell.active).map(|_| shell.active + 1).unwrap_or_default();
+    if let Some(name) = flag(&args, "--tab-name") {
+        shell.name_tab(number, &name);
+    }
+    if let Some(color) = flag(&args, "--tab-color") {
+        shell.color_tab(number, color.parse().ok());
+    }
+    if let Some(index) = flag(&args, "--tab-menu").and_then(|n| n.parse().ok()) {
+        shell.render(&device, &queue, &mut renderer, &view, a.size, 0.0);
+        shell.show_tab_menu(index);
+    }
     for problem in &a.problems {
         shell.notify(problem, true);
     }
@@ -720,6 +732,7 @@ impl App {
         if action != Action::TogglePalette {
             g.shell.palette = None; // running anything dismisses the palette
         }
+        g.shell.close_tab_menu();
         match action {
             Action::TogglePalette => g.shell.toggle_palette(),
             Action::NextTab => g.shell.next_tab(1),
@@ -849,6 +862,16 @@ impl App {
             }
             Action::StartLayout(n) => g.shell.start_layout(n),
             Action::GoWaiting => g.shell.go_waiting(),
+            Action::RenameTab => g.shell.prompt_tab_name(None),
+            Action::RenameTabNumbered(number) => g.shell.prompt_tab_name(Some(number)),
+            Action::ApplyTabName => {
+                if let Some(name) = typed {
+                    g.shell.apply_tab_name(&name);
+                }
+            }
+            Action::AutoTabName(number) => g.shell.name_tab(number, ""),
+            Action::ColorTab(number, color) => g.shell.color_tab(number, color),
+            Action::CloseTabMenu => {}
         }
         if g.shell.tabs.is_empty() {
             el.exit();
@@ -1157,6 +1180,12 @@ impl App {
                     MouseButton::Middle => beacon_vt::MouseButton::Middle,
                     _ => return,
                 };
+                // A right click on a tab shows its menu; with the menu
+                // showing, a click of these buttons puts it away.
+                if state == ElementState::Pressed && (button == beacon_vt::MouseButton::Right && g.shell.tab_menu_at_pointer() || g.shell.close_tab_menu()) {
+                    g.window.request_redraw();
+                    return;
+                }
                 let action = if state == ElementState::Pressed { beacon_vt::MouseAction::Press } else { beacon_vt::MouseAction::Release };
                 let consumed = g.shell.mouse(action, Some(button), mod_bits(self.modifiers));
                 // Right click: copy the selection, or paste when there is none.
@@ -1185,6 +1214,9 @@ impl App {
             WindowEvent::Focused(focused) => {
                 // The cursor is an outline while the window is in the background.
                 g.shell.window_focused = focused;
+                if !focused {
+                    g.shell.close_tab_menu();
+                }
                 g.window.request_redraw();
             }
             WindowEvent::Ime(Ime::Preedit(text, _)) => {
@@ -1202,6 +1234,13 @@ impl App {
                     Some(Action::Copy) if self.modifiers == ModifiersState::CONTROL && g.shell.selection_text().is_none() => None,
                     bound => bound,
                 };
+                // A key puts the menu of a tab away; Escape does only that.
+                if event.state == ElementState::Pressed && !matches!(event.logical_key, Key::Named(NamedKey::Control | NamedKey::Shift | NamedKey::Alt | NamedKey::Super)) && g.shell.close_tab_menu() {
+                    g.window.request_redraw();
+                    if event.logical_key == Key::Named(NamedKey::Escape) {
+                        return;
+                    }
+                }
                 if bound == Some(Action::TogglePalette) {
                     self.perform(el, Action::TogglePalette);
                     return;

@@ -5,22 +5,28 @@
 
 use crate::SpawnOptions;
 use std::{
-    ffi::{OsStr, c_void},
+    ffi::{OsStr, OsString, c_void},
     fs::File,
     io, mem,
-    os::windows::{ffi::OsStrExt, io::FromRawHandle},
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        io::FromRawHandle,
+    },
     ptr,
+    sync::OnceLock,
 };
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Security::{TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY},
     System::{
+        Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
         Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole},
         Pipes::CreatePipe,
         Threading::{
             CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-            EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
+            EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, INFINITE,
             InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
+            OpenProcessToken, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
             STARTUPINFOEXW,
             TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
         },
@@ -65,12 +71,80 @@ fn pipe() -> io::Result<(Handle, Handle)> {
     Ok((Handle(r), Handle(w)))
 }
 
-/// Build a UTF-16 environment block: ours plus `extra` (extra wins).
-fn env_block(extra: &[(String, String)]) -> Vec<u16> {
-    let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
-        .filter(|(k, _)| !extra.iter().any(|(ek, _)| k.eq_ignore_ascii_case(ek)))
-        .collect();
+/// The variables Windows gives a program started now, read from the
+/// registry: the system's and the user's, with `PATH` put together from
+/// both. None if Windows does not say.
+fn system_env() -> Option<Vec<(OsString, OsString)>> {
+    let mut token: HANDLE = ptr::null_mut();
+    // SAFETY: the token is opened for this process, used for the one
+    // call and closed; the block is read up to its double zero, which
+    // Windows ends it with, and then given back.
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_IMPERSONATE, &mut token) == 0 {
+            return None;
+        }
+        let token = Handle(token);
+        let mut block: *mut c_void = ptr::null_mut();
+        if CreateEnvironmentBlock(&mut block, token.0, 0) == 0 || block.is_null() {
+            return None;
+        }
+        let mut vars = Vec::new();
+        let mut at = block as *const u16;
+        while *at != 0 {
+            let mut len = 0;
+            while *at.add(len) != 0 {
+                len += 1;
+            }
+            let entry = std::slice::from_raw_parts(at, len);
+            // A name may begin with `=`, so the one that ends it comes later.
+            if let Some(eq) = entry.iter().skip(1).position(|&c| c == b'=' as u16).map(|i| i + 1) {
+                vars.push((OsString::from_wide(&entry[..eq]), OsString::from_wide(&entry[eq + 1..])));
+            }
+            at = at.add(len + 1);
+        }
+        DestroyEnvironmentBlock(block);
+        Some(vars)
+    }
+}
+
+/// Whether two names are of one variable: Windows tells them apart by
+/// letters, not by their case.
+fn same_name(a: &OsStr, b: &OsStr) -> bool {
+    a.eq_ignore_ascii_case(b) || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+}
+
+/// What a new shell starts with. `system` is what the registry holds
+/// now and `began` the names it held when the first shell was started;
+/// `own` is this process's environment, which is as old as the process.
+///
+/// The registry's values are taken, so that a variable set or changed
+/// since Beacon started reaches the next shell. Of Beacon's own only
+/// the variables the registry does not have are kept, which are the
+/// ones it was started with by hand or by a script; one that was in the
+/// registry and is gone from it was removed by the user, and is left
+/// out. `extra` wins over both.
+fn merge_env(own: Vec<(OsString, OsString)>, system: Option<Vec<(OsString, OsString)>>, began: &[OsString], extra: &[(String, String)]) -> Vec<(OsString, OsString)> {
+    let mut vars = match system {
+        Some(mut system) => {
+            let kept: Vec<_> = own.into_iter().filter(|(k, _)| !system.iter().any(|(s, _)| same_name(s, k)) && !began.iter().any(|b| same_name(b, k))).collect();
+            system.extend(kept);
+            system
+        }
+        None => own,
+    };
+    vars.retain(|(k, _)| !extra.iter().any(|(e, _)| same_name(OsStr::new(e), k)));
     vars.extend(extra.iter().map(|(k, v)| (k.into(), v.into())));
+    vars
+}
+
+/// Build a UTF-16 environment block for a new shell: see `merge_env`.
+fn env_block(extra: &[(String, String)]) -> Vec<u16> {
+    static BEGAN: OnceLock<Vec<OsString>> = OnceLock::new();
+    let system = system_env();
+    let began = BEGAN.get_or_init(|| system.iter().flatten().map(|(k, _)| k.clone()).collect());
+    let mut vars = merge_env(std::env::vars_os().collect(), system, began, extra);
+    // Windows wants the block in the order of the names.
+    vars.sort_by_key(|(k, _)| k.to_string_lossy().to_uppercase());
     let mut block = Vec::new();
     for (k, v) in vars {
         block.extend(k.encode_wide());
@@ -226,5 +300,39 @@ impl Pty {
 impl Drop for Pty {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vars(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        pairs.iter().map(|(k, v)| (k.into(), v.into())).collect()
+    }
+
+    #[test]
+    fn a_new_shell_gets_the_variables_as_the_registry_has_them_now() {
+        let own = vars(&[("Path", "C:\\old"), ("GONE", "1"), ("BY_HAND", "kept"), ("TERM", "dumb")]);
+        let system = vars(&[("PATH", "C:\\old;C:\\new"), ("ADDED", "yes")]);
+        let began: Vec<OsString> = vec!["Path".into(), "GONE".into()];
+        let extra = [("TERM".to_string(), "xterm-256color".to_string())];
+        let mut got = merge_env(own.clone(), Some(system), &began, &extra);
+        got.sort();
+        // Changed and added since the start: as they are now. Removed
+        // since: gone. Given to Beacon alone: still there.
+        assert_eq!(got, vars(&[("ADDED", "yes"), ("BY_HAND", "kept"), ("PATH", "C:\\old;C:\\new"), ("TERM", "xterm-256color")]));
+
+        // When Windows does not say, the shell gets what Beacon has.
+        let mut got = merge_env(own, None, &began, &extra);
+        got.sort();
+        assert_eq!(got, vars(&[("BY_HAND", "kept"), ("GONE", "1"), ("Path", "C:\\old"), ("TERM", "xterm-256color")]));
+    }
+
+    #[test]
+    fn the_registry_is_read() {
+        let system = system_env().expect("the environment of a new program");
+        assert!(system.iter().any(|(k, v)| same_name(k, OsStr::new("PATH")) && !v.is_empty()));
+        assert!(system.iter().any(|(k, _)| same_name(k, OsStr::new("SystemRoot"))));
     }
 }

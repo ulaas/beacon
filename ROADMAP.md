@@ -14,6 +14,10 @@ Version 0.4.0, December 2026.
   Windows, a pseudo-terminal from `openpty` on Linux.
 - Tabs and split panes, resized by dragging, with inactive panes dimmed.
   A new tab or split opens in the directory of the focused pane.
+- A menu on a right click of a tab: a name for it in place of the
+  automatic one, a colour for its dot, and closing it.
+- On Windows a new shell starts with the environment variables as they
+  are set now, not as they were when Beacon started.
 - Scrollback search with a find bar that stays open, with its matches,
   while you type in the shell; and links opened with Ctrl+click (OSC 8
   links and plain web and mail addresses).

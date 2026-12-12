@@ -136,6 +136,7 @@ const ACTIONS: &[(&str, Action)] = &[
     ("last-session", Action::LastSession),
     ("detach", Action::Detach),
     ("move-tab", Action::MoveTab),
+    ("rename-tab", Action::RenameTab),
 ];
 
 /// Bindings in effect when the config file says nothing.

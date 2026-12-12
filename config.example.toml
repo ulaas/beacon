@@ -180,7 +180,7 @@ check = true
 #   rename-session    (none)            previous-prompt   ctrl+shift+pageup
 #   next-session      ctrl+shift+]      previous-session  ctrl+shift+[
 #   last-session      ctrl+shift+l      detach            (none)
-#   move-tab          (none)
+#   move-tab          (none)            rename-tab        (none)
 #                                       next-prompt       ctrl+shift+pagedown
 #   zoom-pane         ctrl+shift+z      increase-font-size  ctrl+equal
 #   reset-font-size   ctrl+0            decrease-font-size  ctrl+minus
