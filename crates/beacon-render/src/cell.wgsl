@@ -80,7 +80,10 @@ fn plain(rgb: vec3<f32>, a: f32) -> FsOut {
 fn coverage(c: vec3<f32>, color: vec3<f32>) -> vec3<f32> {
     let lightness = dot(color, vec3<f32>(0.30, 0.59, 0.11));
     let k = globals.text.y * clamp(4.0 * (0.75 - lightness), 0.0, 1.0);
-    let a = c * (k + 1.0) / (c * k + 1.0);
+    // Full coverage can come out a hair over 1 here, depending on the
+    // colour, and a power of the negative number left below is not a
+    // number: the pixel would not be drawn at all.
+    let a = clamp(c * (k + 1.0) / (c * k + 1.0), vec3<f32>(0.0), vec3<f32>(1.0));
     let inv = vec3<f32>(1.0 / globals.text.x);
     let light = pow(a, inv);
     let dark = vec3<f32>(1.0) - pow(vec3<f32>(1.0) - a, inv);

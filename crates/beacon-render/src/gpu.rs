@@ -288,8 +288,7 @@ impl Renderer {
         // which is what dual-source blending provides. Without it the
         // shader is built without that output and text stays greyscale.
         let dual = device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING);
-        let (keep, drop) = if dual { ("//DUAL ", "//MONO ") } else { ("//MONO ", "//DUAL ") };
-        let cell_source: String = include_str!("cell.wgsl").lines().filter(|l| !l.trim_start().starts_with(drop)).map(|l| l.replacen(keep, "", 1) + "\n").collect();
+        let cell_source = cell_source(dual);
         let blend = if dual {
             let part = |dst| wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: dst, operation: wgpu::BlendOperation::Add };
             wgpu::BlendState { color: part(wgpu::BlendFactor::OneMinusSrc1), alpha: part(wgpu::BlendFactor::OneMinusSrc1Alpha) }
@@ -655,5 +654,24 @@ impl Renderer {
             }
         }
         queue.submit([enc.finish()]);
+    }
+}
+
+/// The cell shader, with or without its second blend output.
+fn cell_source(dual: bool) -> String {
+    let (keep, drop) = if dual { ("//DUAL ", "//MONO ") } else { ("//MONO ", "//DUAL ") };
+    include_str!("cell.wgsl").lines().filter(|l| !l.trim_start().starts_with(drop)).map(|l| l.replacen(keep, "", 1) + "\n").collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use wgpu::naga;
+
+    #[test]
+    fn the_cell_shader_is_valid_both_ways() {
+        for dual in [true, false] {
+            let module = naga::front::wgsl::parse_str(&super::cell_source(dual)).unwrap_or_else(|e| panic!("dual {dual}: {e}"));
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap_or_else(|e| panic!("dual {dual}: {e:?}"));
+        }
     }
 }
