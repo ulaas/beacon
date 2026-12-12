@@ -272,7 +272,7 @@ fn snapshot(a: SnapshotArgs) {
         shell.name_tab(number, &name);
     }
     if let Some(color) = flag(&args, "--tab-color") {
-        shell.color_tab(number, color.parse().ok());
+        shell.color_tab(number, u32::from_str_radix(color.trim_start_matches('#'), 16).ok());
     }
     if let Some(index) = flag(&args, "--tab-menu").and_then(|n| n.parse().ok()) {
         shell.render(&device, &queue, &mut renderer, &view, a.size, 0.0);
@@ -732,7 +732,9 @@ impl App {
         if action != Action::TogglePalette {
             g.shell.palette = None; // running anything dismisses the palette
         }
-        g.shell.close_tab_menu();
+        if action != Action::TabMenuPress {
+            g.shell.close_tab_menu();
+        }
         match action {
             Action::TogglePalette => g.shell.toggle_palette(),
             Action::NextTab => g.shell.next_tab(1),
@@ -871,6 +873,7 @@ impl App {
             }
             Action::AutoTabName(number) => g.shell.name_tab(number, ""),
             Action::ColorTab(number, color) => g.shell.color_tab(number, color),
+            Action::TabMenuPress => g.shell.tab_menu_press(),
             Action::CloseTabMenu => {}
         }
         if g.shell.tabs.is_empty() {

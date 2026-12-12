@@ -71,10 +71,35 @@ const ID_MENU_AUTO: Id = 24;
 const ID_MENU_CLOSE: Id = 25;
 /// The swatch for no colour, then one for each of `TAB_COLORS`.
 const ID_MENU_COLOR: Id = 30;
+/// The band of every hue, to pick a colour of one's own from.
+const ID_MENU_HUE: Id = 26;
 
-/// The colours a tab's dot can be given: what each is called, and its
-/// place among the theme's sixteen, so that it goes with the theme.
-const TAB_COLORS: [(&str, usize); 6] = [("red", 1), ("yellow", 3), ("green", 2), ("cyan", 6), ("blue", 4), ("magenta", 5)];
+/// The colours offered for a tab's dot, 0xRRGGBB: strong ones, which
+/// stand out on a dark title bar and on a light one.
+const TAB_COLORS: [u32; 8] = [0xf04438, 0xf79009, 0xf5c518, 0x17b26a, 0x06aed4, 0x2e90fa, 0x8b5cf6, 0xee46bc];
+/// How many steps the band of hues is drawn in.
+const HUE_STEPS: usize = 54;
+
+/// The colour of a hue, in degrees, at the strength the band shows it.
+fn hue_color(hue: f32) -> u32 {
+    let (s, v) = (0.92, 1.0);
+    let channel = |n: f32| {
+        let k = (n + hue.rem_euclid(360.0) / 60.0) % 6.0;
+        ((v - v * s * k.min(4.0 - k).clamp(0.0, 1.0)) * 255.0).round() as u32
+    };
+    channel(5.0) << 16 | channel(3.0) << 8 | channel(1.0)
+}
+
+/// The hue of a colour, in degrees; None for a grey, which has none.
+fn hue_of(rgb: u32) -> Option<f32> {
+    let [r, g, b] = [(rgb >> 16) as u8 as f32, (rgb >> 8) as u8 as f32, rgb as u8 as f32];
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    if max - min < 1.0 {
+        return None;
+    }
+    let hue = if max == r { (g - b) / (max - min) } else if max == g { 2.0 + (b - r) / (max - min) } else { 4.0 + (r - g) / (max - min) };
+    Some((hue * 60.0).rem_euclid(360.0))
+}
 
 /// A message shown in a corner of the window for a while.
 struct Notice {
@@ -243,9 +268,12 @@ pub enum Action {
     ApplyTabName,
     /// Let the tab of this number go by what runs in it again.
     AutoTabName(usize),
-    /// Give the dot of the tab of this number a colour, by its place
-    /// among the tab colours, or the one it has by itself.
-    ColorTab(usize, Option<u8>),
+    /// Give the dot of the tab of this number a colour, 0xRRGGBB, or
+    /// the one it has by itself.
+    ColorTab(usize, Option<u32>),
+    /// A press on the menu of a tab that picks none of its rows: on
+    /// the band of hues it takes the colour there, and the menu stays.
+    TabMenuPress,
     /// Put away the menu of a tab.
     CloseTabMenu,
 }
@@ -375,7 +403,7 @@ struct SavedTab {
     #[serde(default)]
     name: String,
     #[serde(default)]
-    color: Option<u8>,
+    rgb: Option<u32>,
 }
 
 impl Session {
@@ -584,8 +612,8 @@ pub struct Tab {
     /// The name the user gave the tab; empty while it goes by what
     /// runs in it.
     name: String,
-    /// The colour the user gave its dot, by its place in `TAB_COLORS`.
-    color: Option<u8>,
+    /// The colour the user gave its dot, 0xRRGGBB.
+    color: Option<u32>,
 }
 
 impl Tab {
@@ -804,6 +832,8 @@ pub struct Shell {
     /// and where the menu's corner is.
     tab_menu: Option<(usize, (f32, f32))>,
     menu_frame: Frame,
+    /// The pointer holds the band of hues in that menu.
+    hue_drag: bool,
     /// Daemons of earlier versions that still run, by their pipes.
     older: Vec<String>,
     /// A newer release, when a check found one.
@@ -928,6 +958,7 @@ impl Shell {
             find_frame: Frame::default(),
             naming: 0,
             tab_menu: None,
+            hue_drag: false,
             menu_frame: Frame::default(),
             link: None,
             pointer: None,
@@ -1154,7 +1185,7 @@ impl Shell {
                 });
                 if let Some(tree) = tree {
                     let focus = focus.or(tree.first()).unwrap_or(0);
-                    self.tabs.push(Tab { name: tab.name, color: tab.color.filter(|c| (*c as usize) < TAB_COLORS.len()), ..Tab::new(tree, focus, tab.number) });
+                    self.tabs.push(Tab { name: tab.name, color: tab.rgb.map(|c| c & 0xff_ffff), ..Tab::new(tree, focus, tab.number) });
                 }
             }
             active = saved.active;
@@ -1674,7 +1705,7 @@ impl Shell {
             .filter_map(|tab| {
                 let shape = tab.tree.shape(|_, pane| pane.session.remote_id())?;
                 let focus = tab.session().and_then(|s| s.remote_id()).unwrap_or(0);
-                Some(SavedTab { number: tab.number, focus, shape, name: tab.name.clone(), color: tab.color })
+                Some(SavedTab { number: tab.number, focus, shape, name: tab.name.clone(), rgb: tab.color })
             })
             .collect();
         let Ok(bytes) = serde_json::to_vec(&SavedLayout { active: self.active, tabs }) else { return };
@@ -1720,7 +1751,23 @@ impl Shell {
 
     /// Put the menu of a tab away; true if it was showing.
     pub fn close_tab_menu(&mut self) -> bool {
+        self.hue_drag = false;
         self.tab_menu.take().is_some()
+    }
+
+    /// A press on the menu, off its rows: on the band of hues it takes
+    /// the colour under the pointer, and goes on doing so while held.
+    pub fn tab_menu_press(&mut self) {
+        self.hue_drag = self.pointer.is_some_and(|(x, y)| self.menu_frame.hit(x, y) == Some(ID_MENU_HUE));
+        self.hue_drag_to();
+    }
+
+    /// Give the menu's tab the colour of the band where the pointer is.
+    fn hue_drag_to(&mut self) {
+        if let (true, Some((number, _)), Some((x, _)), Some(band)) = (self.hue_drag, self.tab_menu, self.pointer, self.menu_frame.rect(ID_MENU_HUE)) {
+            let step = (((x - band.x) / band.w.max(1.0)) * HUE_STEPS as f32).floor().clamp(0.0, HUE_STEPS as f32 - 1.0);
+            self.color_tab(number, Some(hue_color(step * 360.0 / HUE_STEPS as f32)));
+        }
     }
 
     /// Ask for a name for the tab of this number, or the one in view.
@@ -1747,18 +1794,11 @@ impl Shell {
         }
     }
 
-    pub fn color_tab(&mut self, number: usize, color: Option<u8>) {
+    pub fn color_tab(&mut self, number: usize, color: Option<u32>) {
         if let Some(index) = self.tab_numbered(number) {
-            self.tabs[index].color = color.filter(|c| (*c as usize) < TAB_COLORS.len());
+            self.tabs[index].color = color.map(|c| c & 0xff_ffff);
             self.save_layout();
         }
-    }
-
-    /// The colour at this place among the tab colours, as the theme has
-    /// it: the brighter of its two forms on a dark theme.
-    fn tab_color(&self, color: u8) -> ui::Color {
-        let place = TAB_COLORS[color as usize % TAB_COLORS.len()].1;
-        ui::rgb(self.theme.palette[if self.theme.light { place } else { place + 8 }])
     }
 
     /// The menu of a tab, at the pointer.
@@ -1766,38 +1806,49 @@ impl Shell {
         let (number, (x, y)) = self.tab_menu?;
         let tab = self.tabs.iter().find(|t| t.number == number)?;
         let (s, t) = (self.scale, &self.theme);
-        let width = 216.0 * s;
+        let width = 236.0 * s;
         let inner = width - 12.0 * s;
-        let item = |id: Id, label: &str, hint: &str| {
-            let mut row = ui::row().id(id).w(inner).h(30.0 * s).pad(10.0 * s, 0.0).gap(10.0 * s).radius(6.0 * s).hover_bg(t.hover).child(ui::text(label, 12.5 * s, t.text).truncate()).child(ui::spacer());
+        let item = |id: Id, label: &str, hint: &str, ink: ui::Color| {
+            let mut row = ui::row().id(id).w(inner).h(30.0 * s).pad(10.0 * s, 0.0).gap(10.0 * s).radius(6.0 * s).hover_bg(t.hover).child(ui::text(label, 12.5 * s, ink).truncate()).child(ui::spacer());
             if !hint.is_empty() {
                 row = row.child(ui::text(hint, 11.0 * s, t.text_dim));
             }
             row
         };
         let line = || ui::col().w(inner).pad(4.0 * s, 4.0 * s).child(El::default().h(1.0).bg(t.panel_border));
-        let swatch = |color: Option<u8>| {
+        let swatch = |place: Option<usize>| {
+            let color = place.map(|n| TAB_COLORS[n]);
             let dot = El::default().w(12.0 * s).h(12.0 * s).radius(6.0 * s);
             let dot = match color {
-                Some(c) => dot.bg(self.tab_color(c)),
+                Some(c) => dot.bg(ui::rgb(c)),
                 None => dot.border((1.5 * s).max(1.0), t.text_dim),
             };
-            let mut el = ui::row().id(ID_MENU_COLOR + color.map_or(0, |c| c as Id + 1)).w(26.0 * s).h(26.0 * s).center().radius(6.0 * s).hover_bg(t.hover_strong).child(dot);
+            let mut el = ui::row().id(ID_MENU_COLOR + place.map_or(0, |n| n as Id + 1)).w(22.0 * s).h(26.0 * s).center().radius(6.0 * s).hover_bg(t.hover_strong).child(dot);
             if tab.color == color {
                 el = el.bg(t.selected);
             }
             el
         };
+        // Every hue in a band, to press or drag along; a taller piece
+        // marks the hue of a colour that is not one of the swatches.
+        let piece = (4.0 * s).round();
+        let marked = tab.color.filter(|c| !TAB_COLORS.contains(c)).and_then(hue_of).map(|hue| ((hue / 360.0 * HUE_STEPS as f32).round() as usize).min(HUE_STEPS - 1));
+        let band = ui::row().id(ID_MENU_HUE).h(24.0 * s).children((0..HUE_STEPS).map(|n| {
+            let color = ui::rgb(hue_color(n as f32 * 360.0 / HUE_STEPS as f32));
+            if marked == Some(n) { El::default().w(piece).h(22.0 * s).radius(2.0 * s).bg(color).border((1.5 * s).max(1.0), t.text) } else { El::default().w(piece).h(12.0 * s).bg(color) }
+        }));
         let mut panel = ui::col().id(ID_MENU).w(width).pad(6.0 * s, 6.0 * s).gap(1.0 * s).bg(t.panel).radius(9.0 * s).border(1.0, t.panel_border);
-        panel = panel.child(item(ID_MENU_RENAME, "Rename tab\u{2026}", self.hints.get(&Action::RenameTab).map_or("", String::as_str)));
+        panel = panel.child(item(ID_MENU_RENAME, "Rename tab\u{2026}", self.hints.get(&Action::RenameTab).map_or("", String::as_str), t.text));
         if !tab.name.is_empty() {
-            panel = panel.child(item(ID_MENU_AUTO, "Use the automatic name", ""));
+            panel = panel.child(item(ID_MENU_AUTO, "Use the automatic name", "", t.text));
         }
         panel = panel
             .child(line())
-            .child(ui::row().w(inner).h(32.0 * s).pad(4.0 * s, 0.0).gap(3.0 * s).child(swatch(None)).children((0..TAB_COLORS.len() as u8).map(|c| swatch(Some(c)))))
+            .child(ui::row().w(inner).h(32.0 * s).pad(4.0 * s, 0.0).gap(2.0 * s).child(swatch(None)).children((0..TAB_COLORS.len()).map(|n| swatch(Some(n)))))
+            .child(ui::row().w(inner).h(30.0 * s).pad(4.0 * s, 0.0).child(band))
             .child(line())
-            .child(item(ID_MENU_CLOSE, "Close tab", ""));
+            // Amber, as what asks for care: it ends the tab's shells.
+            .child(item(ID_MENU_CLOSE, "Close tab", "", t.waiting));
         // The menu floats from a point: what it is hung on has no height,
         // and the menu's width, so that their left edges are in line.
         Some(ui::col().child(El::default().h(y)).child(ui::row().child(El::default().w(x)).child(El::default().w(width).h(0.0).popup(panel))))
@@ -2084,6 +2135,12 @@ impl Shell {
         }
         let left = button == Some(MouseButton::Left);
 
+        // Holding the band of hues in a tab's menu picks along it.
+        if self.hue_drag {
+            self.hue_drag_to();
+            self.hue_drag &= !(action == MouseAction::Release && left);
+            return false;
+        }
         // Dragging a divider between panes resizes them.
         if let Some(split) = self.divider_drag {
             if let (Some((px, py)), Some(tab)) = (self.pointer, self.tabs.get_mut(self.active)) {
@@ -3430,8 +3487,9 @@ impl Shell {
                 Some(ID_MENU_RENAME) => Action::RenameTabNumbered(number),
                 Some(ID_MENU_AUTO) => Action::AutoTabName(number),
                 Some(ID_MENU_CLOSE) => self.tab_numbered(number).map_or(Action::CloseTabMenu, Action::CloseTab),
-                Some(id) if (ID_MENU_COLOR..=ID_MENU_COLOR + TAB_COLORS.len() as Id).contains(&id) => Action::ColorTab(number, (id - ID_MENU_COLOR).checked_sub(1).map(|c| c as u8)),
-                _ => Action::CloseTabMenu,
+                Some(id) if (ID_MENU_COLOR..=ID_MENU_COLOR + TAB_COLORS.len() as Id).contains(&id) => Action::ColorTab(number, (id - ID_MENU_COLOR).checked_sub(1).map(|n| TAB_COLORS[n as usize])),
+                Some(_) => Action::TabMenuPress,
+                None => Action::CloseTabMenu,
             });
         }
         if let Some(p) = &self.palette {
@@ -3528,7 +3586,7 @@ impl Shell {
                     // the user gave a colour keeps it, and is larger, with
                     // a ring around it while a shell waits for the user.
                     (status, Some(color)) => {
-                        let dot = El::default().w(8.0 * s).h(8.0 * s).radius(4.0 * s).bg(self.tab_color(color));
+                        let dot = El::default().w(8.0 * s).h(8.0 * s).radius(4.0 * s).bg(ui::rgb(color));
                         if status == Status::Waiting { ui::row().w(14.0 * s).h(14.0 * s).center().radius(7.0 * s).border((1.5 * s).max(1.0), t.waiting).child(dot) } else { dot }
                     }
                     (status, None) => El::default().w(6.0 * s).h(6.0 * s).radius(3.0 * s).bg(match status {
@@ -4413,11 +4471,10 @@ mod tests {
         shell.apply_tab_name("logs");
         assert_eq!(shell.tabs[1].title(), "logs");
 
-        shell.color_tab(second, Some(2));
-        assert_eq!((shell.tabs[0].color, shell.tabs[1].color), (None, Some(2)));
-        shell.color_tab(second, Some(200));
-        assert_eq!(shell.tabs[1].color, None, "a colour there is not is no colour");
-        shell.color_tab(second, Some(4));
+        shell.color_tab(second, Some(0x2e90fa));
+        assert_eq!((shell.tabs[0].color, shell.tabs[1].color), (None, Some(0x2e90fa)));
+        shell.color_tab(second, Some(0xff12_3456));
+        assert_eq!(shell.tabs[1].color, Some(0x123456), "a colour is three bytes");
         shell.color_tab(second, None);
         assert_eq!(shell.tabs[1].color, None);
 
@@ -4427,9 +4484,24 @@ mod tests {
     }
 
     #[test]
+    fn the_band_of_hues_goes_round_the_colours() {
+        use super::{HUE_STEPS, hue_color, hue_of};
+        assert_eq!((hue_color(0.0) >> 16, hue_color(120.0) >> 8 & 0xff, hue_color(240.0) & 0xff), (255, 255, 255));
+        assert_eq!(hue_color(0.0), hue_color(360.0));
+        // Each step of the band is found again from its colour, which
+        // is how the menu marks the one a tab has.
+        for n in 0..HUE_STEPS {
+            let hue = n as f32 * 360.0 / HUE_STEPS as f32;
+            let back = hue_of(hue_color(hue)).unwrap();
+            assert!((back - hue).abs() < 1.0, "{hue} came back as {back}");
+        }
+        assert_eq!((hue_of(0x808080), hue_of(0xffffff)), (None, None));
+    }
+
+    #[test]
     fn a_layout_saved_before_tabs_had_names_is_still_read() {
         let old: super::SavedLayout = serde_json::from_str(r#"{"active":0,"tabs":[{"number":3,"focus":7,"shape":{"Leaf":7}}]}"#).unwrap();
-        assert_eq!((old.tabs[0].number, old.tabs[0].name.as_str(), old.tabs[0].color), (3, "", None));
+        assert_eq!((old.tabs[0].number, old.tabs[0].name.as_str(), old.tabs[0].rgb), (3, "", None));
     }
 
     #[test]
