@@ -20,6 +20,8 @@ use std::{
     thread,
 };
 
+mod workspace;
+
 /// Most palette rows shown at once.
 const PALETTE_ROWS: usize = 9;
 
@@ -31,7 +33,7 @@ const ID_MAXIMIZE: Id = 4;
 const ID_CLOSE: Id = 5;
 
 /// Height of the title bar, in logical pixels (points on macOS).
-pub const TITLE_BAR_HEIGHT: f32 = 40.0;
+pub const TITLE_BAR_HEIGHT: f32 = 46.0;
 /// Room for the system's window buttons at the left of the title bar on
 /// macOS, where Beacon draws none of its own at the right; elsewhere it
 /// draws minimise, maximise and close, 46 each.
@@ -75,6 +77,7 @@ const ID_MENU_COLOR: Id = 30;
 const ID_MENU_HUE: Id = 26;
 /// The magnifying glass in the title bar, which opens the search.
 const ID_FIND_OPEN: Id = 27;
+const ID_TAB_LIST: Id = 28;
 
 /// The colours offered for a tab's dot, 0xRRGGBB: strong ones, which
 /// stand out on a dark title bar and on a light one.
@@ -150,6 +153,11 @@ fn wrap(glyphs: &mut beacon_render::Glyphs, text: &str, font: Font, px: f32, max
 pub enum Action {
     NewTab,
     SelectTab(usize),
+    TabList,
+    VerticalTabs,
+    PickPane(PaneId),
+    ScrollBottom,
+    CopyDirectory,
     CloseTab(usize),
     DismissNotice(usize),
     FontBigger,
@@ -641,7 +649,7 @@ impl Tab {
 
     /// The most pressing status among the tab's panes.
     fn status(&self) -> Status {
-        self.tree.leaves().into_iter().map(|(_, _, p)| p.session.status).max().unwrap_or_default()
+        self.tree.maximum(|p| p.session.status).unwrap_or_default()
     }
 
     fn title(&self) -> String {
@@ -667,6 +675,7 @@ impl Tab {
 pub struct Palette {
     pub input: TextInput,
     selected: usize,
+    wheel_rest: f32,
     mode: Mode,
 }
 
@@ -763,6 +772,7 @@ pub struct Shell {
     pub palette: Option<Palette>,
     /// The settings dialog, when open, and where it was last drawn.
     pub settings: Option<Settings>,
+    settings_advanced: bool,
     settings_frame: Frame,
     /// Whether the dialog is shown in a window of its own, as it is but
     /// in a snapshot; the size of that window, where the pointer is in
@@ -801,6 +811,8 @@ pub struct Shell {
     blink_timer: Arc<std::sync::atomic::AtomicBool>,
     /// Whether the list of agents is shown beside the panes.
     pub sidebar: bool,
+    vertical_tabs: bool,
+    rail: workspace::Rail,
     /// The view of the agents' changes, while it is open.
     review: Option<Review>,
     /// Where threads merging or removing an agent report.
@@ -862,6 +874,7 @@ pub struct Shell {
     /// The link under the pointer while Ctrl is held.
     link: Option<beacon_vt::Link>,
     pub pointer: Option<(f32, f32)>,
+    pub tab_drag: Option<(usize, (f32, f32))>,
     /// Where the focused pane was drawn in the last frame.
     pane_rect: ui::Rect,
     /// The divider being dragged, if any.
@@ -908,6 +921,7 @@ impl Shell {
             theme,
             palette: None,
             settings: None,
+            settings_advanced: false,
             settings_frame: Frame::default(),
             settings_apart: false,
             settings_size: (0, 0),
@@ -930,6 +944,8 @@ impl Shell {
             blink_timer: Default::default(),
             status_timer: Default::default(),
             sidebar: false,
+            vertical_tabs: config.window.vertical_tabs,
+            rail: Default::default(),
             review: None,
             jobs: std::sync::mpsc::channel(),
             stuck: None,
@@ -964,6 +980,7 @@ impl Shell {
             menu_frame: Frame::default(),
             link: None,
             pointer: None,
+            tab_drag: None,
             pane_rect: ui::Rect::default(),
             divider_drag: None,
             bar_drag: None,
@@ -999,6 +1016,10 @@ impl Shell {
             if let Some(mux) = &self.mux {
                 mux.set_scrollback(config.terminal.scrollback);
             }
+        }
+        if self.config.window.vertical_tabs != config.window.vertical_tabs {
+            self.vertical_tabs = config.window.vertical_tabs;
+            self.sidebar = false;
         }
         self.config = config.clone();
         self.theme = config.theme();
@@ -1929,11 +1950,14 @@ impl Shell {
     /// Change the font size by `step` points, or back to the configured
     /// size with `None`.
     pub fn zoom_font(&mut self, step: Option<f32>) {
-        self.font_zoom = match step {
+        let zoom = match step {
             Some(step) => (self.font_zoom + step).max(6.0 - self.font_size).min(72.0 - self.font_size),
             None => 0.0,
         };
-        self.rebuild_painter();
+        if self.font_zoom != zoom {
+            self.font_zoom = zoom;
+            self.rebuild_painter();
+        }
     }
 
     /// The display's scale factor changed, as when the window moves to
@@ -2007,8 +2031,11 @@ impl Shell {
         let tab = self.tabs.get(self.active)?;
         let id = tab.tree.pane_at(px, py)?;
         let rect = tab.tree.rect_of(id)?;
+        if px < rect.x + rect.w - BAR_REACH * self.scale {
+            return None;
+        }
         let bar = tab.tree.get(id)?.session.term.scrollbar().filter(|bar| bar.total > bar.len)?;
-        (px >= rect.x + rect.w - BAR_REACH * self.scale).then_some((id, rect, bar))
+        Some((id, rect, bar))
     }
 
     /// Scroll a pane so that its scrollbar's thumb is where the pointer
@@ -2052,6 +2079,7 @@ impl Shell {
         changed |= self.review_pump();
         changed |= self.jobs_pump();
         let mut exited = Vec::new();
+        let mut due: Option<std::time::Instant> = None;
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             for (id, _, pane) in tab.tree.leaves_mut() {
                 changed |= pane.session.pump();
@@ -2063,6 +2091,8 @@ impl Shell {
                 pane.rang = waiting;
                 if pane.session.exited() {
                     exited.push((index, id));
+                } else if let Some(deadline) = pane.session.status_deadline() {
+                    due = Some(due.map_or(deadline, |old| old.min(deadline)));
                 }
             }
         }
@@ -2077,7 +2107,6 @@ impl Shell {
         }
         // A busy shell goes idle by staying quiet, which sends nothing:
         // come back when the first of them is due.
-        let due = self.tabs.iter().flat_map(|t| t.tree.leaves()).filter_map(|(_, _, p)| p.session.status_deadline()).min();
         if let Some(due) = due
             && !self.status_timer.swap(true, std::sync::atomic::Ordering::Relaxed)
         {
@@ -2378,10 +2407,10 @@ impl Shell {
         };
         let mut field = ui::row().h(34.0 * s).grow().child(self.icon("\u{E721}", 11.0, t.text_dim)).child(El::default().w(9.0 * s));
         if !find.input.before_caret().is_empty() {
-            field = field.child(ui::text(find.input.before_caret(), 13.0 * s, t.text));
+            field = field.child(ui::text(find.input.before_caret(), 13.0 * s, t.text).truncate_start());
         }
         if !find.input.preedit.is_empty() {
-            field = field.child(ui::text(find.input.preedit.as_str(), 13.0 * s, t.accent));
+            field = field.child(ui::text(find.input.preedit.as_str(), 13.0 * s, t.accent).truncate_start());
         }
         // The caret shows while the bar has the keyboard.
         field = field.child(El::default().w((1.5 * s).round().max(1.0)).h(16.0 * s).bg(if find.typing { t.accent } else { [0.0; 4] }));
@@ -2398,9 +2427,9 @@ impl Shell {
             .gap(4.0 * s)
             .bg(t.panel)
             .radius(8.0 * s)
-            .border(1.0, t.panel_border)
+            .border(1.0, if find.typing { t.accent } else { t.panel_border })
             .child(field)
-            .child(ui::text(count, 11.5 * s, t.text_dim))
+            .child(ui::text(count, 11.5 * s, if find.done && find.search.total() == 0 && !find.input.text().is_empty() { t.waiting } else { t.text_dim }).truncate())
             .child(El::default().w(4.0 * s))
             .child(button(ID_FIND_OLDER, "\u{E70E}"))
             .child(button(ID_FIND_NEWER, "\u{E70D}"))
@@ -2459,8 +2488,24 @@ impl Shell {
     /// full-screen programs that ask for that, and otherwise scrolls the
     /// scrollback.
     pub fn wheel(&mut self, rows: f32, mod_bits: u16) {
+        if let Some(p) = &mut self.palette {
+            // Do not scroll the shell behind a modal, or change an answer
+            // to a confirmation question by accident.
+            if matches!(p.mode, Mode::Commands | Mode::Sessions | Mode::MoveTab) {
+                p.wheel_rest -= rows;
+                let steps = p.wheel_rest.trunc() as isize;
+                p.wheel_rest -= steps as f32;
+                if steps != 0 {
+                    self.palette_move(steps);
+                }
+            }
+            return;
+        }
         if self.review.is_some() {
             return self.review_scroll(-(rows.round() as isize));
+        }
+        if self.scroll_rail(rows) {
+            return;
         }
         // The wheel acts on the pane under the pointer without moving focus.
         let previous = self.focus_under_pointer();
@@ -2530,10 +2575,19 @@ impl Shell {
     // ------------------------------------------------------------ palette
 
     pub fn toggle_palette(&mut self) {
-        self.refresh_profiles();
-        self.refresh_imports();
+        if self.palette.take().is_none() {
+            self.refresh_profiles();
+            self.refresh_imports();
+            self.review = None;
+            self.palette = Some(Palette::default());
+        }
+    }
+
+    pub fn tab_list(&mut self) {
         self.review = None;
-        self.palette = if self.palette.is_some() { None } else { Some(Palette::default()) };
+        let mut p = Palette::default();
+        p.input.insert("@");
+        self.palette = Some(p);
     }
 
     /// Whether a panel over the window has the keyboard and the mouse.
@@ -2555,12 +2609,14 @@ impl Shell {
     /// A list over this window takes the place of a dialog over it.
     fn close_settings_inside(&mut self) {
         if self.settings_inside() {
-            self.settings = None;
+            self.close_settings();
         }
     }
 
     pub fn close_settings(&mut self) {
-        self.settings = None;
+        if let Some(settings) = self.settings.take() {
+            self.settings_advanced = settings.advanced;
+        }
         self.settings_at = None;
     }
 
@@ -2610,8 +2666,12 @@ impl Shell {
     // ----------------------------------------------------------- settings
 
     pub fn toggle_settings(&mut self) {
-        if self.settings.take().is_none() {
-            self.open_settings(Settings::new());
+        if self.settings.is_some() {
+            self.close_settings();
+        } else {
+            let mut settings = Settings::new();
+            settings.advanced = self.settings_advanced;
+            self.open_settings(settings);
         }
     }
 
@@ -2673,6 +2733,14 @@ impl Shell {
         let edits = st.press(&self.settings_frame, pointer, &settings_cx!(self));
         self.settings_done();
         edits
+    }
+
+    /// Hover styles depend on which control is under the pointer. Keep
+    /// exact positions for clicks and always process motion during a drag.
+    pub fn move_settings_pointer(&mut self, pos: (f32, f32)) -> bool {
+        let previous = self.settings_at.replace(pos);
+        self.settings.as_ref().is_some_and(Settings::dragging)
+            || previous.and_then(|(x, y)| self.settings_frame.hit(x, y)) != self.settings_frame.hit(pos.0, pos.1)
     }
 
     pub fn settings_drag(&mut self) -> Vec<Edit> {
@@ -3358,6 +3426,24 @@ impl Shell {
             Mode::Stuck(n) => return self.stuck_entries(n),
             Mode::Commands => {}
         }
+        // A leading @ narrows the palette to open tabs. Avoid constructing
+        // unrelated commands, profiles and import entries in this view.
+        if let Some(filter) = name.strip_prefix('@') {
+            let filter = filter.trim().to_lowercase();
+            let mut tabs: Vec<_> = self.tabs.iter().enumerate().filter_map(|(i, tab)| {
+                let number = i + 1;
+                let label = format!("{number}   {}", tab.title());
+                if !filter.is_empty() && !matches(&filter, &label) {
+                    return None;
+                }
+                let hint = if i == self.active { "Current".into() } else { String::new() };
+                Some(Entry { label, action: Action::SelectTab(i), dot: Some(tab.status()), hint, detail: String::new(), session: None })
+            }).collect();
+            if let Ok(number @ 1..) = filter.parse::<usize>() {
+                tabs.sort_by_key(|e| e.action != Action::SelectTab(number - 1));
+            }
+            return tabs;
+        }
         let fixed = [
             ("New tab", Action::NewTab),
             ("Close tab", Action::CloseCurrentTab),
@@ -3372,6 +3458,9 @@ impl Shell {
             ("Paste", Action::Paste),
             ("Next tab", Action::NextTab),
             ("Previous tab", Action::PrevTab),
+            ("Switch to tab\u{2026}", Action::TabList),
+            (if self.vertical_tabs && !self.sidebar { "Use horizontal tabs" } else { "Use vertical tabs" }, Action::VerticalTabs),
+            ("Scroll to bottom", Action::ScrollBottom),
             (if self.shader_on { "Turn shader effect off" } else { "Turn shader effect on" }, Action::ToggleShader),
             (if self.maximized { "Restore window" } else { "Maximize window" }, Action::ToggleMaximize),
             ("Minimize window", Action::Minimize),
@@ -3393,6 +3482,9 @@ impl Shell {
         all.extend(self.profiles.iter().enumerate().filter(|(_, p)| !p.in_use).map(|(i, p)| Entry { detail: String::new(), session: None, dot: None, label: format!("Load profile: {}", p.name), hint: String::new(), action: Action::LoadProfile(i) }));
         all.extend(self.imports.iter().enumerate().map(|(i, (name, _))| Entry { detail: String::new(), session: None, dot: None, label: format!("Import the look of {name}"), hint: String::new(), action: Action::Import(i) }));
         let mut more: Vec<(String, Action)> = Vec::new();
+        if self.current_directory().is_some() {
+            more.push(("Copy current directory".into(), Action::CopyDirectory));
+        }
         if self.persistent() {
             more.push((format!("Detach: close this window, session {} keeps running", self.session_name), Action::Detach));
             more.push(("Next session".into(), Action::NextSession));
@@ -3413,7 +3505,31 @@ impl Shell {
         if !self.older.is_empty() {
             all.push(Entry { detail: String::new(), session: None, dot: None, label: "End the earlier version\u{2019}s shells\u{2026}".into(), hint: String::new(), action: Action::EndOlder });
         }
-        all.retain(|e| matches(query, &e.label));
+        if !name.is_empty() {
+            let query = name.to_lowercase();
+            let binding = self.bindings.iter().find(|b| b.label.eq_ignore_ascii_case(name) || b.chord.eq_ignore_ascii_case(name));
+            let mut ranked: Vec<_> = all.into_iter().filter_map(|mut e| {
+                if let Some(b) = binding.filter(|b| b.action == e.action) {
+                    e.hint.clone_from(&b.label);
+                    return Some((0, e));
+                }
+                let label = e.label.to_lowercase();
+                let rank = if label == query || e.hint.eq_ignore_ascii_case(&query) {
+                    0
+                } else if label.starts_with(&query) {
+                    1
+                } else if query.split_whitespace().all(|word| label.contains(word)) {
+                    2
+                } else if query.contains('+') && e.hint.to_lowercase().contains(&query) {
+                    3
+                } else {
+                    return None;
+                };
+                Some((rank, e))
+            }).collect();
+            ranked.sort_by_key(|(rank, _)| *rank);
+            return ranked.into_iter().map(|(_, e)| e).collect();
+        }
         all
     }
 
@@ -3448,10 +3564,30 @@ impl Shell {
         }
     }
 
+    fn palette_move(&mut self, steps: isize) {
+        let Some(p) = &self.palette else { return };
+        let last = self.entries(p.input.text()).len().saturating_sub(1);
+        if let Some(p) = &mut self.palette {
+            p.selected = p.selected.saturating_add_signed(steps).min(last);
+        }
+    }
+
+    pub fn palette_page(&mut self, down: bool) {
+        let Some(p) = &self.palette else { return };
+        if matches!(p.mode, Mode::Commands | Mode::Sessions | Mode::MoveTab) {
+            let shown = self.overlay_frame.hits().filter(|(id, _)| (ID_PALETTE_ITEM..ID_NOTICE).contains(id)).count().max(1);
+            self.palette_move(if down { shown as isize } else { -(shown as isize) });
+        }
+    }
+
     /// Handle a key while the palette is open. Returns the action to run.
     pub fn palette_key(&mut self, key: EditKey) -> Option<Action> {
-        let query = self.palette.as_ref()?.input.text().to_string();
-        let entries = self.entries(&query);
+        let p = self.palette.as_ref()?;
+        let entries = match key {
+            EditKey::Enter | EditKey::Up | EditKey::Down => self.entries(p.input.text()),
+            EditKey::Delete if p.mode == Mode::Sessions && p.input.text().is_empty() => self.entries(""),
+            _ => Vec::new(),
+        };
         let p = self.palette.as_mut()?;
         let n = entries.len().max(1);
         match key {
@@ -3531,8 +3667,13 @@ impl Shell {
             Some(_) => return Some(Action::Find), // the bar itself: not a click on the terminal
             None => {}
         }
-        Some(match self.frame.hit(x, y)? {
+        let hit = self.frame.hit(x, y)?;
+        if let Some(action) = workspace::action(hit) {
+            return Some(action);
+        }
+        Some(match hit {
             ID_NEW_TAB => Action::NewTab,
+            ID_TAB_LIST => Action::TabList,
             ID_SETTINGS => Action::ToggleSettings,
             ID_FIND_OPEN => Action::Find,
             ID_SESSIONS => Action::Sessions,
@@ -3555,25 +3696,30 @@ impl Shell {
         ui::text(glyph, px * self.scale, color).font(Font::Icons)
     }
 
-    fn chrome_tree(&self) -> El {
+    fn chrome_tree(&mut self) -> El {
+        let rail = self.rail_tree();
         let (s, t) = (self.scale, &self.theme);
 
         // Fit the tabs between the fixed parts of the bar. When they get
         // crowded, inactive tabs lose their close button; when even that
         // is not enough, show the tabs around the active one and a count
         // of the rest.
-        let n = self.tabs.len();
+        let wide = self.size.0 as f32 / s;
+        let vertical = self.rail_visible() && self.vertical_tabs && !self.sidebar;
+        let n = if vertical { 0 } else { self.tabs.len() };
         let gap = 4.0 * s;
         // The session's name, when there are sessions: a button to the list.
-        let session = self.session_name().map(|name| name.chars().take(24).collect::<String>());
+        let session = self.session_name().filter(|_| wide >= 560.0).map(|name| name.chars().take(if wide < 640.0 { 0 } else if wide < 850.0 { 10 } else { 20 }).collect::<String>());
         let chip_w = session.as_ref().map_or(0.0, |name| (48.0 + 7.5 * name.chars().count() as f32) * s);
         let (buttons_left, buttons_right) = SYSTEM_BUTTONS;
-        let mut avail = self.size.0 as f32 - (336.0 - 3.0 * 46.0 + buttons_left + buttons_right) * s - chip_w;
+        let commands = wide >= 800.0;
+        let actions = if wide < 460.0 { 0.0 } else { 76.0 };
+        let mut avail = self.size.0 as f32 - (145.0 + actions + if commands { 112.0 } else { 0.0 } + buttons_left + buttons_right) * s - chip_w;
         let compact = avail / (n.max(1) as f32) < 110.0 * s;
         // The active tab keeps room for some of its title and its close button.
-        let active_extra = if compact { 52.0 * s } else { 0.0 };
+        let active_extra = if compact && wide >= 400.0 { 52.0 * s } else { 0.0 };
         avail -= active_extra;
-        let min_w = if compact { 48.0 * s } else { 72.0 * s };
+        let min_w = if compact { 48.0 * s } else { 94.0 * s };
         let fits = |space: f32| (((space + gap) / (min_w + gap)).floor().max(1.0)) as usize;
         let visible = if n <= fits(avail) { n } else { fits(avail - 40.0 * s).min(n) };
         let first = (self.active + 1).saturating_sub(visible).min(n - visible);
@@ -3583,7 +3729,7 @@ impl Shell {
             let active = i == self.active;
             let mut el = ui::row()
                 .id(ID_TAB + i as Id)
-                .h(30.0 * s)
+                .h(34.0 * s)
                 .shrink()
                 .min_w(if active { min_w + active_extra } else { min_w })
                 .max_w(220.0 * s)
@@ -3602,20 +3748,21 @@ impl Shell {
                     (status, None) => El::default().w(6.0 * s).h(6.0 * s).radius(3.0 * s).bg(match status {
                         Status::Waiting => t.waiting,
                         Status::Busy => t.accent,
-                        Status::Idle if active => t.text,
+                        Status::Idle if active => t.accent,
                         Status::Idle => [t.text_dim[0], t.text_dim[1], t.text_dim[2], 0.5],
                     }),
                 })
-                .child(ui::text(tab.title(), 12.5 * s, if active { t.text } else { [t.text_dim[0], t.text_dim[1], t.text_dim[2], t.text_dim[3] * 0.65] }).truncate());
+                .child({
+                    let title = ui::text(tab.title(), 13.0 * s, if active { t.text } else { t.text_dim }).truncate();
+                    if active { title.bold() } else { title }
+                });
             if active || !compact {
                 el = el.child(ui::row().id(ID_TAB_CLOSE + i as Id).w(18.0 * s).h(18.0 * s).center().radius(4.0 * s).hover_bg(t.hover_strong).child(self.icon("\u{E8BB}", 8.0, t.text_dim)));
             }
-            // No tab has a background until the pointer is over it: the
-            // active one is told apart by its brighter title.
-            el
+            if active { el.bg(tab_bg).border(1.0, [t.panel_border[0], t.panel_border[1], t.panel_border[2], t.panel_border[3] * self.tab_opacity]) } else { el }
         });
         let hidden = n - visible;
-        let more = (hidden > 0).then(|| ui::row().w(36.0 * s).h(30.0 * s).center().child(ui::text(format!("+{hidden}"), 12.0 * s, t.text_dim)));
+        let more = (hidden > 0 && wide >= 395.0).then(|| ui::row().id(ID_TAB_LIST).w(36.0 * s).h(30.0 * s).center().radius(7.0 * s).bg(t.sunken).hover_bg(t.hover_strong).child(ui::text(format!("+{hidden}"), 12.0 * s, t.text_dim)));
 
         let window_button = |id: Id, glyph: &str, hover: ui::Color| ui::row().id(id).w(46.0 * s).fill_h().center().hover_bg(hover).hover_fg(t.text).child(self.icon(glyph, 10.0, t.text_dim));
 
@@ -3623,14 +3770,21 @@ impl Shell {
             .h(TITLE_BAR_HEIGHT * s)
             .gap(4.0 * s)
             .child(El::default().w((4.0 + buttons_left) * s))
+            .child(self.workspace_button(vertical))
+            .children(vertical.then(|| ui::row().shrink().gap(10.0 * s)
+                .child(ui::text("Beacon", 14.0 * s, t.text).bold())
+                .child(ui::text("/", 14.0 * s, t.text_dim))
+                .child(ui::text(self.tabs.get(self.active).map(Tab::title).unwrap_or_default(), 13.0 * s, t.text_dim).truncate())))
             .children(tabs)
             .children(more)
-            .child(ui::row().id(ID_NEW_TAB).w(30.0 * s).h(30.0 * s).center().radius(7.0 * s).hover_bg(t.hover).child(self.icon("\u{E710}", 10.0, t.text_dim)))
-            .child(ui::spacer().min_w(48.0 * s).fill_h().id(ID_DRAG))
-            .children(session.map(|name| ui::row().id(ID_SESSIONS).h(28.0 * s).pad(10.0 * s, 0.0).gap(8.0 * s).radius(7.0 * s).hover_bg(t.hover).child(self.icon("\u{E7C4}", 11.0, t.text_dim)).child(ui::text(name, 12.0 * s, t.text_dim)).children((!self.calling.is_empty()).then(|| El::default().w(7.0 * s).h(7.0 * s).radius(3.5 * s).bg(t.waiting)))))
-            .child(El::default().w(if chip_w > 0.0 { 6.0 * s } else { 0.0 }))
-            .child(window_button(ID_FIND_OPEN, "\u{E721}", t.hover))
-            .child(window_button(ID_SETTINGS, "\u{E713}", t.hover));
+            .children((!vertical && wide >= 340.0).then(|| self.tool_button(ID_NEW_TAB, "\u{E710}")))
+            .child(ui::spacer().min_w(if wide < 500.0 { 4.0 } else { 32.0 } * s).fill_h().id(ID_DRAG))
+            .children(commands.then(|| self.commands_button()))
+            .children(session.map(|name| ui::row().id(ID_SESSIONS).max_w(chip_w).h(28.0 * s).pad(10.0 * s, 0.0).gap(8.0 * s).radius(7.0 * s).hover_bg(t.hover).child(self.icon("\u{E7C4}", 11.0, t.text_dim)).child(ui::text(name, 12.0 * s, t.text_dim).truncate()).children((!self.calling.is_empty()).then(|| El::default().w(7.0 * s).h(7.0 * s).radius(3.5 * s).bg(t.waiting)))))
+            .child(El::default().w(if chip_w > 0.0 { 6.0 * s } else { 0.0 }));
+        if wide >= 460.0 {
+            title_bar = title_bar.child(self.tool_button(ID_FIND_OPEN, "\u{E721}")).child(self.tool_button(ID_SETTINGS, "\u{E713}"));
+        }
         if buttons_right > 0.0 {
             title_bar = title_bar
                 .child(window_button(ID_MINIMIZE, "\u{E921}", t.hover))
@@ -3638,40 +3792,10 @@ impl Shell {
                 .child(window_button(ID_CLOSE, "\u{E8BB}", t.danger));
         }
 
-        let mut body = ui::row().grow();
-        if self.sidebar {
-            body = body.child(self.sidebar_tree());
-        }
-        ui::col().bg([t.chrome[0], t.chrome[1], t.chrome[2], self.opacity]).child(title_bar).child(body.child(ui::slot(ID_PANE).fill_h()))
-    }
-
-    /// The list of agents beside the panes.
-    fn sidebar_tree(&self) -> El {
-        let (s, t) = (self.scale, &self.theme);
-        let agents = self.agents();
-        let shown = self.tabs.get(self.active).map(|tab| (self.active, tab.focus));
-        let add = ui::row().id(ID_AGENT_NEW).w(24.0 * s).h(24.0 * s).center().radius(6.0 * s).hover_bg(t.hover_strong).hover_fg(t.text).child(self.icon("\u{E710}", 9.0, t.text_dim));
-        let review = ui::row().id(ID_REVIEW_OPEN).h(24.0 * s).pad(8.0 * s, 0.0).center().radius(6.0 * s).hover_bg(t.hover_strong).hover_fg(t.text).child(ui::text("Changes", 11.0 * s, t.text_dim));
-        let header = ui::row().h(34.0 * s).pad(6.0 * s, 0.0).gap(2.0 * s).child(ui::text("AGENTS", 10.5 * s, t.text_dim).bold()).child(ui::spacer()).child(review).child(add);
-        let mut list = ui::col().w(216.0 * s).fill_h().pad(8.0 * s, 2.0 * s).gap(2.0 * s).bg(ui::rgba(0x000000, 0.16)).child(header);
-        for (n, (tab, pane, name, status)) in agents.iter().enumerate() {
-            let (dot, doing) = match status {
-                Status::Waiting => (t.waiting, "Waiting for you"),
-                Status::Busy => (t.accent, "Working"),
-                Status::Idle => ([t.text_dim[0], t.text_dim[1], t.text_dim[2], 0.6], "Idle"),
-            };
-            let words = ui::col().grow().gap(2.0 * s).child(ui::text(*name, 12.5 * s, t.text).truncate()).child(ui::text(doing, 11.0 * s, if *status == Status::Waiting { t.waiting } else { t.text_dim }).truncate());
-            let mut row = ui::row().id(ID_AGENT + n as Id).h(44.0 * s).pad(10.0 * s, 0.0).gap(10.0 * s).radius(7.0 * s).hover_bg(t.hover).child(El::default().w(7.0 * s).h(7.0 * s).radius(3.5 * s).bg(dot)).child(words);
-            if shown == Some((*tab, *pane)) {
-                row = row.bg(t.selected);
-            }
-            list = list.child(row);
-        }
-        if agents.is_empty() {
-            let hint = self.hints.get(&Action::NewAgent).map_or("the + above".to_string(), |keys| keys.clone());
-            list = list.child(ui::col().pad(6.0 * s, 6.0 * s).gap(4.0 * s).child(ui::text("No agents yet.", 12.0 * s, t.text_dim)).child(ui::text(format!("Start one with {hint}."), 12.0 * s, t.text_dim).truncate()));
-        }
-        list
+        let body = ui::row().grow().children(rail).child(ui::slot(ID_PANE).fill_h());
+        ui::col().bg([t.chrome[0], t.chrome[1], t.chrome[2], self.opacity])
+            .child(title_bar).child(El::default().h(1.0).bg(t.panel_border))
+            .child(body).children(self.status_bar())
     }
 
     fn palette_tree(&self, p: &Palette) -> El {
@@ -3679,13 +3803,16 @@ impl Shell {
         let entries = self.entries(p.input.text());
         let width = (560.0 * s).min(self.size.0 as f32 - 32.0 * s).max(120.0 * s);
 
-        let mut field = ui::row().h(48.0 * s).pad(16.0 * s, 0.0).child(self.icon("\u{E721}", 13.0, t.text_dim)).child(El::default().w(12.0 * s));
+        let commands = p.mode == Mode::Commands;
+        let tabs = commands && p.input.text().trim_start().starts_with('@');
+        let glyph = if tabs { "\u{E7C4}" } else { "\u{E721}" };
+        let mut field = ui::row().h(48.0 * s).pad(16.0 * s, 0.0).child(self.icon(glyph, 14.0, t.accent)).child(El::default().w(12.0 * s));
         let empty = p.input.text().is_empty() && p.input.preedit.is_empty();
         if !p.input.before_caret().is_empty() {
-            field = field.child(ui::text(p.input.before_caret(), 14.0 * s, t.text));
+            field = field.child(ui::text(p.input.before_caret(), 14.0 * s, t.text).truncate_start());
         }
         if !p.input.preedit.is_empty() {
-            field = field.child(ui::text(p.input.preedit.as_str(), 14.0 * s, t.accent));
+            field = field.child(ui::text(p.input.preedit.as_str(), 14.0 * s, t.accent).truncate_start());
         }
         field = field.child(El::default().w((1.5 * s).round().max(1.0)).h(18.0 * s).bg(t.accent));
         let stuck_said = self.stuck.as_ref().map(|(_, stuck)| stuck.text().lines().next().unwrap_or_default().to_string()).unwrap_or_default();
@@ -3708,7 +3835,7 @@ impl Shell {
                     Mode::Update => "Update Beacon?",
                     Mode::MoveTab => "Move this tab to a session, or type a name for a new one",
                     Mode::RenameTab => "The tab\u{2019}s name; none for the automatic one",
-                    Mode::Commands => "Type a command",
+                    Mode::Commands => "Search commands or shortcuts",
                 },
                 14.0 * s,
                 t.text_dim,
@@ -3717,15 +3844,31 @@ impl Shell {
             field = field.child(ui::text(p.input.after_caret(), 14.0 * s, t.text).truncate());
         }
 
+        if commands {
+            if p.input.text() == "@" && p.input.preedit.is_empty() && p.input.after_caret().is_empty() {
+                field = field.child(ui::text(" Tab name or number", 14.0 * s, t.text_dim).truncate());
+            }
+            let position = format!("{} / {}", (p.selected + 1).min(entries.len()), entries.len());
+            field = field.child(ui::spacer()).child(El::default().w(10.0 * s)).child(ui::text(position, 11.5 * s, t.text_dim));
+        }
+
         // As many rows as the window has room for; keep the selected one in view.
-        let pitch = if entries.iter().any(|e| e.session.is_some()) { 54.0 } else { 36.0 };
+        let pitch = if entries.iter().any(|e| e.session.is_some()) { 54.0 } else if commands { 40.0 } else { 36.0 };
         // More of the session marked: each of its shells, and the end of a screen.
         let marked = entries.get(p.selected).and_then(|e| e.session).and_then(|n| self.sessions.get(n)).filter(|_| p.mode == Mode::Sessions);
         let (shells, screen): (Vec<&str>, Vec<&str>) = marked.map(|m| (if m.shells.len() > 1 { m.shells.iter().map(String::as_str).take(6).collect() } else { Vec::new() }, m.screen.lines().collect())).unwrap_or_default();
         let more_h = if shells.is_empty() && screen.is_empty() { 0.0 } else { (shells.len() as f32 * 18.0 + screen.len() as f32 * 15.0 + if screen.is_empty() { 20.0 } else { 40.0 }) * s };
         let room = ((self.size.1 as f32 - 180.0 * s - more_h) / (pitch * s)).floor().max(1.0) as usize;
         let shown = PALETTE_ROWS.min(room);
-        let first = (p.selected + 1).saturating_sub(shown);
+        // Keep room below the selection so wheel and page navigation reveal
+        // upcoming commands, even before the highlight reaches the last row.
+        let first = if commands {
+            p.selected.saturating_sub(shown / 2).min(entries.len().saturating_sub(shown))
+        } else {
+            (p.selected + 1).saturating_sub(shown)
+        };
+        let keycap = |label: &str| ui::row().h(21.0 * s).pad(7.0 * s, 0.0).radius(5.0 * s)
+            .bg(t.sunken).border(1.0, t.panel_border).child(ui::text(label, 11.0 * s, t.text_dim));
         let rows = entries.iter().enumerate().skip(first).take(shown).map(|(i, e)| {
             // A session: its name and where it stands, what it runs
             // under that, and its own two buttons.
@@ -3745,7 +3888,7 @@ impl Shell {
                 }
                 return row;
             }
-            let mut row = ui::row().id(ID_PALETTE_ITEM + i as Id).h(34.0 * s).pad(12.0 * s, 0.0).gap(12.0 * s).radius(6.0 * s).hover_bg(t.hover);
+            let mut row = ui::row().id(ID_PALETTE_ITEM + i as Id).h((pitch - 2.0) * s).pad(12.0 * s, 0.0).gap(12.0 * s).radius(6.0 * s).hover_bg(t.hover);
             if let Some(status) = e.dot {
                 row = row.child(El::default().w(7.0 * s).h(7.0 * s).radius(3.5 * s).bg(match status {
                     Status::Waiting => t.waiting,
@@ -3753,9 +3896,28 @@ impl Shell {
                     Status::Idle => [t.text_dim[0], t.text_dim[1], t.text_dim[2], 0.6],
                 }));
             }
-            row = row.child(ui::text(e.label.as_str(), 13.0 * s, t.text).truncate()).child(ui::spacer());
+            if commands && !tabs {
+                let glyph = match e.action {
+                    Action::NewTab | Action::NewSession => "\u{E710}",
+                    Action::ClosePane | Action::CloseCurrentTab | Action::CloseWindow => "\u{E711}",
+                    Action::FontBigger | Action::FontSmaller | Action::FontReset => "\u{E8D2}",
+                    Action::ToggleSettings => "\u{E713}",
+                    Action::ToggleShader => "\u{E790}",
+                    Action::Find | Action::ZoomPane => "\u{E721}",
+                    Action::NewAgent | Action::Review | Action::ToggleSidebar => "\u{E99A}",
+                    Action::RenameSession | Action::RenameTab => "\u{E70F}",
+                    Action::TabList | Action::SelectTab(_) | Action::Sessions => "\u{E7C4}",
+                    Action::Copy => "\u{E923}",
+                    Action::Paste => "\u{E8F1}",
+                    Action::SplitRight | Action::SplitDown => "\u{E756}",
+                    _ => "\u{E7C4}",
+                };
+                row = row.child(self.icon(glyph, 12.0, if i == p.selected { t.accent } else { t.text_dim }));
+            }
+            let label = ui::text(e.label.as_str(), 13.0 * s, t.text).truncate();
+            row = row.child(if commands && i == p.selected { label.bold() } else { label }).child(ui::spacer());
             if !e.hint.is_empty() {
-                row = row.child(ui::text(e.hint.as_str(), 11.5 * s, t.text_dim));
+                row = row.child(if commands { keycap(&e.hint) } else { ui::text(e.hint.as_str(), 11.5 * s, t.text_dim) });
             }
             if i == p.selected {
                 row = row.bg(t.selected);
@@ -3768,7 +3930,9 @@ impl Shell {
                 match p.mode {
                     Mode::Agent => "The agent gets a branch and a worktree of that name",
                     Mode::Rename => "Shells and tabs stay as they are",
-                    Mode::Sessions | Mode::Commands | Mode::End(_) | Mode::Merge(_) | Mode::Remove(_) | Mode::Stuck(_) | Mode::Older | Mode::Update => "Nothing matches",
+                    Mode::Commands if tabs => "No open tabs match",
+                    Mode::Commands => "No commands match. Try a shorter search.",
+                    Mode::Sessions | Mode::End(_) | Mode::Merge(_) | Mode::Remove(_) | Mode::Stuck(_) | Mode::Older | Mode::Update => "Nothing matches",
                     Mode::MoveTab => "Type a name to move the tab to a new session",
                     Mode::RenameTab => "Nothing matches",
                 },
@@ -3793,12 +3957,24 @@ impl Shell {
             }
             panel = panel.child(El::default().h(1.0).bg(t.panel_border)).child(more);
         }
+        if commands && self.size.1 as f32 >= 200.0 * s {
+            let hint = |key: &str, text: &str| ui::row().gap(6.0 * s).child(keycap(key)).child(ui::text(text, 11.5 * s, t.text_dim));
+            let mut footer = ui::row().h(39.0 * s).pad(16.0 * s, 0.0).gap(16.0 * s);
+            if width >= 400.0 * s && !tabs {
+                footer = footer.child(hint("@", "Search tabs"));
+            }
+            footer = footer.child(ui::spacer()).child(hint("Enter", if tabs { "Switch" } else { "Run" }));
+            if width >= 245.0 * s {
+                footer = footer.child(hint("Esc", "Close"));
+            }
+            panel = panel.child(El::default().h(1.0).bg(t.panel_border)).child(footer);
+        }
         if p.mode == Mode::Sessions {
             // What the keys do to the session marked.
             let key = |keys: &str, does: &str| ui::row().gap(6.0 * s).child(ui::text(keys, 11.0 * s, t.text)).child(ui::text(does, 11.0 * s, t.text_dim));
             panel = panel.child(El::default().h(1.0).bg(t.panel_border)).child(ui::row().h(32.0 * s).pad(18.0 * s, 0.0).gap(18.0 * s).child(key("Enter", "go to it")).child(key("F2", "rename")).child(key("Del", "end")));
         }
-        ui::col().id(ID_SCRIM).align_center().bg(t.scrim).child(El::default().h(72.0 * s)).child(panel)
+        ui::col().id(ID_SCRIM).align_center().bg(t.scrim).child(El::default().h((self.size.1 as f32 * 0.10).min(72.0 * s))).child(panel)
     }
 
     /// Draw the whole window into `target`.
@@ -3916,6 +4092,9 @@ impl Shell {
                         clip: beacon_render::NO_CLIP,
                     });
                 }
+                if several && id == focus && !tab.zoomed && pad >= 2.0 {
+                    self.overlay.push(solid(ui::Rect { h: (2.0 * s).round().min(pad), ..rect }, self.theme.accent));
+                }
                 // Panes without keyboard focus are dimmed.
                 if several && id != focus {
                     self.overlay.push(solid(rect, [chrome[0], chrome[1], chrome[2], self.config.window.dim_inactive]));
@@ -3927,6 +4106,10 @@ impl Shell {
                 self.blink_epoch = std::time::Instant::now();
             }
             (self.blinking, self.blink_shown) = (blinking, blink_on || moved);
+        }
+        self.draw_grid_size();
+        if let Some(rect) = self.drop_marker() {
+            self.overlay.push(solid(rect, self.theme.accent));
         }
         self.find_frame = Frame::default();
         if let Some(tree) = self.find_tree() {
@@ -3989,6 +4172,52 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::matches;
+
+    #[test]
+    fn command_palette_finds_shortcuts_and_keeps_navigation_modal() {
+        use super::{Action, EditKey, Mode, Palette, Shell};
+        let config = crate::config::Config::default();
+        let mut shell = Shell::new(&config, 1.0, std::sync::Arc::new(|| {}));
+        let keys = crate::keys::Keymap::new(&config.keys).0;
+        shell.bindings = keys.bindings();
+        shell.hints = keys.hints();
+        shell.palette = Some(Palette::default());
+        assert_eq!(shell.entries("tab new")[0].action, Action::NewTab);
+        assert_eq!(shell.entries("Ctrl+Shift+C")[0].action, Action::Copy);
+        assert_eq!(shell.entries("Ctrl+Shift+C")[0].hint, "Ctrl+Shift+C");
+        shell.wheel(-0.5, 0);
+        shell.wheel(-0.5, 0);
+        assert_eq!(shell.palette_key(EditKey::Enter), Some(Action::CloseCurrentTab));
+        shell.paste("ctrl+shift+t");
+        assert_eq!(shell.palette_key(EditKey::Enter), Some(Action::NewTab));
+        shell.palette = Some(Palette { mode: Mode::Older, ..Default::default() });
+        shell.wheel(-3.0, 0);
+        shell.palette_page(true);
+        assert_eq!(shell.palette.as_ref().unwrap().selected, 0);
+    }
+
+    #[test]
+    fn tab_overflow_opens_a_filterable_list() {
+        use super::{Action, EditKey, Shell, ID_TAB_LIST, ui};
+        let config = crate::config::Config { shell: crate::testing::SHELL.into(), ..Default::default() };
+        let mut shell = Shell::new(&config, 1.0, std::sync::Arc::new(|| {}));
+        for name in ["Docs", "Build", "Logs"] {
+            shell.new_tab(None);
+            shell.tabs.last_mut().unwrap().name = name.into();
+        }
+        shell.size = (480, 400);
+        let tree = shell.chrome_tree();
+        shell.frame = ui::render(&tree, (480.0, 400.0), None, &mut shell.painter.glyphs, &mut Vec::new());
+        let more = shell.frame.rect(ID_TAB_LIST).unwrap();
+        assert_eq!(shell.action_at(more.x + 5.0, more.y + 5.0), Some(Action::TabList));
+        shell.tab_list();
+        assert_eq!(shell.entries("@").len(), 3);
+        assert_eq!(shell.entries("@2")[0].action, Action::SelectTab(1));
+        shell.text("LOG");
+        assert_eq!(shell.palette_key(EditKey::Enter), Some(Action::SelectTab(2)));
+        shell.text("xxx");
+        assert_eq!(shell.palette_key(EditKey::Enter), None);
+    }
 
     #[test]
     fn palette_filter_matches_all_words_in_any_order() {

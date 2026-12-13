@@ -197,6 +197,18 @@ pub enum Page {
     Keys,
 }
 
+impl Page {
+    fn simple_description(self) -> Option<&'static str> {
+        match self {
+            Self::Appearance => Some("Choose a theme, adjust transparency and try an effect"),
+            Self::Text => Some("Choose a terminal font and preview its size"),
+            Self::Terminal => Some("Set your shell, cursor and session behaviour"),
+            Self::Keys => Some("Customise keyboard shortcuts"),
+            _ => None,
+        }
+    }
+}
+
 /// Pages in sidebar order: name, icon (Segoe Fluent Icons), and what is on them.
 const PAGES: [(Page, &str, &str, &str); 8] = [
     (Page::Appearance, "Appearance", "\u{E771}", "Theme, window and effects"),
@@ -279,6 +291,8 @@ impl Slider {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Toggle {
+    StatusBar,
+    VerticalTabs,
     Shader,
     Persist,
     Blink,
@@ -289,6 +303,8 @@ enum Toggle {
 impl Toggle {
     fn path(self) -> [&'static str; 2] {
         match self {
+            Toggle::StatusBar => ["window", "status-bar"],
+            Toggle::VerticalTabs => ["window", "vertical-tabs"],
             Toggle::Shader => ["window", "shader"],
             Toggle::Persist => ["session", "persist"],
             Toggle::Blink => ["terminal", "cursor-blink"],
@@ -299,6 +315,8 @@ impl Toggle {
 
     fn get(self, c: &Config) -> bool {
         match self {
+            Toggle::StatusBar => c.window.status_bar,
+            Toggle::VerticalTabs => c.window.vertical_tabs,
             Toggle::Shader => c.window.shader,
             Toggle::Persist => c.session.persist,
             Toggle::Blink => c.terminal.cursor_blink,
@@ -402,6 +420,10 @@ impl Drop {
         }
     }
 
+    fn empty_shader(n: usize, config: &Config) -> &'static str {
+        if n == 0 && config.window.shader_slots()[1..].iter().all(Option::is_none) { "Old monitor" } else { "None" }
+    }
+
     /// What the list offers: the name shown and the value it stands for.
     fn options(self, cx: &Cx<'_>) -> Vec<(String, String)> {
         let same = |names: &[String]| names.iter().map(|n| (n.clone(), n.clone())).collect::<Vec<_>>();
@@ -415,7 +437,7 @@ impl Drop {
                 vec![("Claude Code".to_string(), run("claude")), ("Codex".to_string(), run("codex")), ("Gemini CLI".to_string(), run("gemini")), ("Aider".to_string(), run("aider")), ("A plain shell".to_string(), cx.config.shell.clone())]
             }
             // With no shader chosen at all, the effect is the one built in.
-            Drop::Shader(n) => std::iter::once((if n == 0 && cx.config.shader_files().len() <= usize::from(cx.config.window.shader_file.is_some()) { "Old monitor" } else { "None" }.to_string(), String::new())).chain(crate::effects::EFFECTS.iter().map(|e| (e.name.to_string(), format!("{}{}", crate::effects::PREFIX, e.id)))).chain(cx.shaders.iter().map(|file| (file.rsplit(['/', '\\']).next().unwrap_or(file).to_string(), file.clone()))).collect(),
+            Drop::Shader(n) => std::iter::once((Self::empty_shader(n, cx.config).to_string(), String::new())).chain(crate::effects::EFFECTS.iter().map(|e| (e.name.to_string(), format!("{}{}", crate::effects::PREFIX, e.id)))).chain(cx.shaders.iter().map(|file| (file.rsplit(['/', '\\']).next().unwrap_or(file).to_string(), file.clone()))).collect(),
         };
         // What is set by hand is offered too, so it can be chosen again.
         let now = self.value(cx);
@@ -440,6 +462,9 @@ enum Slot {
 
 /// The command-line flag that set a setting for this run, if one did.
 fn overridden_by(slot: Slot, config: &Config) -> Option<&'static str> {
+    if config.overridden.is_empty() {
+        return None;
+    }
     let place = slot.path().join(".");
     config.overridden.iter().find(|(at, _)| *at == place).map(|(_, flag)| *flag)
 }
@@ -459,12 +484,13 @@ impl Slot {
 
     /// Whether the setting differs from its default.
     fn changed(self, c: &Config) -> bool {
-        let d = Config::default();
+        static DEFAULTS: std::sync::LazyLock<Config> = std::sync::LazyLock::new(Config::default);
+        let d = &*DEFAULTS;
         match self {
-            Slot::Slider(s) => (s.get(c) - s.get(&d)).abs() > 1e-4,
-            Slot::Toggle(t) => t.get(c) != t.get(&d),
+            Slot::Slider(s) => (s.get(c) - s.get(d)).abs() > 1e-4,
+            Slot::Toggle(t) => t.get(c) != t.get(d),
             Slot::Backdrop => c.window.backdrop != d.window.backdrop,
-            Slot::Choice(choice) => choice.value(c) != choice.value(&d),
+            Slot::Choice(choice) => choice.value(c) != choice.value(d),
             Slot::Drop(Drop::TerminalFont) => c.font.family.is_some(),
             Slot::Drop(Drop::InterfaceFont) => c.font.ui_family.is_some(),
             Slot::Drop(Drop::Shell) => c.shell != d.shell,
@@ -603,6 +629,7 @@ fn action_label(name: &str) -> String {
 
 /// Whether every word of `query` is somewhere in `text`, in any letter case.
 fn found(query: &str, text: &str) -> bool {
+    if query.is_empty() { return true; }
     let text = text.to_lowercase();
     query.split_whitespace().all(|word| text.contains(&word.to_lowercase()))
 }
@@ -632,6 +659,7 @@ enum Ctl {
     Panel,
     Close,
     Page(Page),
+    Advanced(bool),
     Theme(usize),
     Toggle(Toggle),
     Slider(Slider),
@@ -715,6 +743,7 @@ struct Row {
 }
 
 pub struct Settings {
+    pub advanced: bool,
     page: Page,
     /// What is typed in the search box; when not empty, matching
     /// settings of every page are shown in place of a page.
@@ -778,6 +807,7 @@ const LIST_ROWS: usize = 7;
 impl Settings {
     pub fn new() -> Self {
         Settings {
+            advanced: false,
             page: Page::Appearance,
             query: String::new(),
             scroll: 0.0,
@@ -814,6 +844,7 @@ impl Settings {
     /// `@pixels` after either scrolls the page.
     pub fn at(page: &str, cx: &Cx<'_>) -> Self {
         let mut st = Self::new();
+        st.advanced = !page.eq_ignore_ascii_case("simple");
         if let Some(query) = page.strip_prefix("search:") {
             st.query = query.to_string();
             let mut input = TextInput::default();
@@ -1059,8 +1090,13 @@ impl Settings {
         match ctl {
             Ctl::Close => self.closed = true,
             Ctl::Panel => {}
-            Ctl::Page(page) => {
-                *self = Settings { page, hits: std::mem::take(&mut self.hits), order: std::mem::take(&mut self.order), kb: at.is_none().then_some(ctl), ..Settings::new() };
+            Ctl::Page(_) | Ctl::Advanced(_) => {
+                let (page, advanced) = match ctl {
+                    Ctl::Page(page) => (page, self.advanced),
+                    Ctl::Advanced(false) if self.page.simple_description().is_none() => (Page::Appearance, false),
+                    _ => (self.page, ctl == Ctl::Advanced(true)),
+                };
+                *self = Settings { page, advanced, hits: std::mem::take(&mut self.hits), order: std::mem::take(&mut self.order), kb: at.is_none().then_some(ctl), ..Settings::new() };
             }
             Ctl::Theme(n) => {
                 // A theme is a fresh start: single colours set before go.
@@ -1251,6 +1287,10 @@ impl Settings {
             }
             return Vec::new(); // a modifier on its own, or a key that cannot be bound
         }
+        if code == Some(KeyCode::KeyF) && mods == ModifiersState::CONTROL {
+            self.kb = None;
+            return self.act(Some(Ctl::Field(Field::Search)), None, cx);
+        }
         let typed = text.filter(|t| !t.is_empty() && t.chars().all(|c| !c.is_control()));
         let plain = !mods.control_key() && !mods.alt_key();
         if code == Some(KeyCode::Tab) && plain {
@@ -1387,7 +1427,7 @@ impl Settings {
             Some((f, input)) if *f == field => {
                 el = el.border(1.0, t.accent);
                 if !input.before_caret().is_empty() {
-                    el = el.child(ui::text(input.before_caret(), px, t.text).font(font));
+                    el = el.child(ui::text(input.before_caret(), px, t.text).font(font).truncate_start());
                 }
                 el = el.child(El::default().w((1.5 * s).round().max(1.0)).h(16.0 * s).bg(t.accent));
                 if input.text().is_empty() {
@@ -1479,7 +1519,19 @@ impl Settings {
     fn dropdown(&mut self, drop: Drop, cx: &Cx<'_>) -> El {
         let (s, t) = (cx.s, cx.theme);
         let now = drop.value(cx);
-        let label = drop.options(cx).into_iter().find(|(_, value)| *value == now).map_or(now, |(label, _)| label);
+        // A font's value is already its label. Avoid copying every installed
+        // family (twice) on each frame just to display the selected one.
+        let label = match drop {
+            Drop::TerminalFont | Drop::InterfaceFont => now,
+            Drop::Shader(n) if now.is_empty() => Drop::empty_shader(n, cx.config).to_string(),
+            Drop::Shader(_) => {
+                let path = std::path::Path::new(&now);
+                crate::effects::named(path).flatten().map(|e| e.name)
+                    .or_else(|| cx.shaders.contains(&now).then(|| now.rsplit(['/', '\\']).next()).flatten())
+                    .unwrap_or(&now).to_string()
+            }
+            _ => drop.options(cx).into_iter().find(|(_, value)| *value == now).map_or(now, |(label, _)| label),
+        };
         let open = self.open == Some(drop);
         let closed = ui::row()
             .id(self.id(Ctl::DropOpen(drop)))
@@ -1546,7 +1598,8 @@ impl Settings {
     /// the right, and a way back to the default when it was changed.
     fn item(&mut self, title: &str, about: &str, control: El, slot: Option<Slot>, cx: &Cx<'_>) -> Row {
         let (s, t) = (cx.s, cx.theme);
-        let h = 62.0 * s;
+        let stacked = cx.window.0 < 840.0 * s;
+        let h = if stacked { 98.0 } else { 62.0 } * s;
         // A setting the command line set for this run says so: the
         // control shows what is in force, and a change waits for a start
         // without the flag.
@@ -1555,17 +1608,31 @@ impl Settings {
             Some(flag) => ui::text(format!("Set by {flag} on the command line, for this run only"), 11.5 * s, t.waiting),
             None => ui::text(about, 11.5 * s, t.text_dim),
         };
-        let words = ui::col().grow().gap(3.0 * s).child(ui::text(title, 13.0 * s, t.text).truncate()).child(line.truncate());
-        let mut card = ui::row().h(h - 6.0 * s).pad(14.0 * s, 0.0).gap(10.0 * s).radius(8.0 * s).bg(t.raised).border(1.0, t.panel_border).child(words);
+        let words = ui::col().grow().gap(3.0 * s)
+            .child(ui::row().child(ui::text(title, 13.0 * s, t.text).bold().truncate()))
+            .child(ui::row().child(line.truncate()));
+        let mut controls = ui::row().gap(10.0 * s);
         if let Some(slot) = slot.filter(|slot| flag.is_none() && slot.changed(cx.config)) {
-            card = card.child(self.icon_button(Ctl::Reset(slot), "\u{E7A7}", cx));
+            controls = controls.child(self.icon_button(Ctl::Reset(slot), "\u{E7A7}", cx));
         }
-        Row { h, el: ui::col().h(h).child(card.child(control)), words: format!("{title} {about}"), heading: false, ids: self.ids() }
+        let card = if stacked {
+            ui::col().pad(14.0 * s, 10.0 * s)
+        } else {
+            ui::row().pad(14.0 * s, 0.0).gap(10.0 * s)
+        };
+        let card = card.h(h - 6.0 * s).radius(8.0 * s).bg(t.raised).border(1.0, t.panel_border)
+            .child(words).child(controls.child(control));
+        let mut words = format!("{title} {about}");
+        if !self.query.is_empty() && let Some(slot) = slot {
+            words.push(' ');
+            words.push_str(&slot.path().join("."));
+        }
+        Row { h, el: ui::col().h(h).child(card), words, heading: false, ids: self.ids() }
     }
 
     fn heading(title: &str, cx: &Cx<'_>) -> Row {
         let h = 32.0 * cx.s;
-        Row { h, el: ui::row().h(h).pad(2.0 * cx.s, 0.0).child(ui::text(title.to_uppercase(), 10.5 * cx.s, cx.theme.text_dim).bold()), words: String::new(), heading: true, ids: (0, 0) }
+        Row { h, el: ui::row().h(h).pad(2.0 * cx.s, 0.0).child(ui::text(title, 13.0 * cx.s, cx.theme.text).bold()), words: String::new(), heading: true, ids: (0, 0) }
     }
 
     /// A line of plain explanation under a setting.
@@ -1574,16 +1641,17 @@ impl Settings {
         Row { h, el: ui::row().h(h).pad(4.0 * cx.s, 0.0).gap(8.0 * cx.s).child(ui::text("\u{E946}", 11.0 * cx.s, cx.theme.text_dim).font(Font::Icons)).child(ui::text(text, 11.5 * cx.s, cx.theme.text_dim).truncate()), words: String::new(), heading: false, ids: (0, 0) }
     }
 
-    /// The built-in themes, four to a row, each drawn in its own colours.
+    /// The built-in themes, two or four to a row, each drawn in its own colours.
     fn themes(&mut self, rows: &mut Vec<Row>, cx: &Cx<'_>) {
         let (s, t) = (cx.s, cx.theme);
         let presets = &crate::theme::PRESETS;
         let chosen = cx.config.theme.name.as_deref().and_then(crate::theme::Preset::find).map_or(presets[0].id, |p| p.id);
         let customised = (0..ALL_COLORS).any(|i| color_set(i, cx.config));
-        for (line, group) in presets.chunks(4).enumerate() {
+        let columns = if cx.window.0 < 800.0 * s { 2 } else { 4 };
+        for (line, group) in presets.chunks(columns).enumerate() {
             let mut cards = ui::row().gap(10.0 * s);
             for (offset, preset) in group.iter().enumerate() {
-                let (n, look) = (line * 4 + offset, preset.theme());
+                let (n, look) = (line * columns + offset, preset.theme());
                 let on = preset.id == chosen;
                 let colour = |i: usize| ui::rgb(look.palette[i]);
                 // A small terminal: a prompt, a command, and the named colours.
@@ -1601,11 +1669,16 @@ impl Settings {
             }
             let h = 106.0 * s;
             let names: Vec<&str> = group.iter().map(|p| p.name).collect();
-            rows.push(Row { h, el: ui::col().h(h).child(cards), words: format!("theme themes colour scheme {}", names.join(" ")), heading: false, ids: self.ids() });
+            rows.push(Row { h, el: ui::col().h(h).child(cards), words: format!("theme.name themes colour scheme {}", names.join(" ")), heading: false, ids: self.ids() });
         }
         if customised {
-            rows.push(Self::note("Some colours were changed on the Colours page. Choosing a theme puts them back.", cx));
+            rows.push(Self::note("Choosing a theme resets custom colours. Edit them in Advanced under Colours.", cx));
         }
+    }
+
+    // Search always uses the complete pages, even from Simple.
+    fn full_page(&self) -> bool {
+        self.advanced || !self.query.trim().is_empty()
     }
 
     fn appearance(&mut self, cx: &Cx<'_>) -> Vec<Row> {
@@ -1613,29 +1686,39 @@ impl Settings {
         let mut rows = vec![Self::heading("Theme", cx)];
         self.themes(&mut rows, cx);
 
+        rows.push(Self::heading("Workspace", cx));
+        let control = self.toggle(Toggle::VerticalTabs, cx);
+        rows.push(self.item("Vertical tabs", "Start with tabs and split panes listed on the left", control, Some(Slot::Toggle(Toggle::VerticalTabs)), cx));
+        let control = self.toggle(Toggle::StatusBar, cx);
+        rows.push(self.item("Status bar", "Show the folder, pane controls and font size below the terminal", control, Some(Slot::Toggle(Toggle::StatusBar)), cx));
         rows.push(Self::heading("Window", cx));
         let control = self.slider(Slider::Opacity, false, cx);
-        rows.push(self.item("Opacity", "How solid the window and terminal background are", control, Some(Slot::Slider(Slider::Opacity)), cx));
-        let control = self.slider(Slider::TabOpacity, false, cx);
-        rows.push(self.item("Active tab opacity", "How solid the highlight of the active tab is", control, Some(Slot::Slider(Slider::TabOpacity)), cx));
-        let mut backdrops = ui::row().pad(2.0 * s, 0.0).h(30.0 * s).gap(2.0 * s).radius(7.0 * s).bg(t.sunken).border(1.0, t.panel_border);
-        for (backdrop, label) in [(Backdrop::None, "None"), (Backdrop::Mica, "Mica"), (Backdrop::Acrylic, "Acrylic"), (Backdrop::Tabbed, "Tabbed")] {
-            let on = c.window.backdrop == backdrop;
-            let mut option = ui::row().id(self.id(Ctl::Backdrop(backdrop))).h(24.0 * s).pad(11.0 * s, 0.0).radius(5.0 * s).child(ui::text(label, 12.0 * s, if on { t.text } else { t.text_dim }));
-            option = if on { option.bg(t.selected).border(1.0, t.accent) } else { option.hover_bg(t.hover) };
-            backdrops = backdrops.child(option);
+        rows.push(self.item("Opacity", "Lower values make the window more transparent", control, Some(Slot::Slider(Slider::Opacity)), cx));
+        if self.full_page() {
+            let control = self.slider(Slider::TabOpacity, false, cx);
+            rows.push(self.item("Active tab opacity", "How solid the highlight of the active tab is", control, Some(Slot::Slider(Slider::TabOpacity)), cx));
+            let mut backdrops = ui::row().pad(2.0 * s, 0.0).h(30.0 * s).gap(2.0 * s).radius(7.0 * s).bg(t.sunken).border(1.0, t.panel_border);
+            for (backdrop, label) in [(Backdrop::None, "None"), (Backdrop::Mica, "Mica"), (Backdrop::Acrylic, "Acrylic"), (Backdrop::Tabbed, "Tabbed")] {
+                let on = c.window.backdrop == backdrop;
+                let mut option = ui::row().id(self.id(Ctl::Backdrop(backdrop))).h(24.0 * s).pad(11.0 * s, 0.0).radius(5.0 * s).child(ui::text(label, 12.0 * s, if on { t.text } else { t.text_dim }));
+                option = if on { option.bg(t.selected).border(1.0, t.accent) } else { option.hover_bg(t.hover) };
+                backdrops = backdrops.child(option);
+            }
+            rows.push(self.item("Backdrop", "What Windows draws behind the window, seen when opacity is under 100%", backdrops, Some(Slot::Backdrop), cx));
+            let control = self.slider(Slider::Padding, false, cx);
+            rows.push(self.item("Padding", "Space between a pane's edge and its text", control, Some(Slot::Slider(Slider::Padding)), cx));
+            let control = self.slider(Slider::Dim, false, cx);
+            rows.push(self.item("Dim inactive panes", "How much split panes without keyboard focus are darkened", control, Some(Slot::Slider(Slider::Dim)), cx));
         }
-        rows.push(self.item("Backdrop", "What Windows draws behind the window, seen when opacity is under 100%", backdrops, Some(Slot::Backdrop), cx));
-        let control = self.slider(Slider::Padding, false, cx);
-        rows.push(self.item("Padding", "Space between a pane's edge and its text", control, Some(Slot::Slider(Slider::Padding)), cx));
-        let control = self.slider(Slider::Dim, false, cx);
-        rows.push(self.item("Dim inactive panes", "How much split panes without keyboard focus are darkened", control, Some(Slot::Slider(Slider::Dim)), cx));
 
         rows.push(Self::heading("Effects", cx));
         let control = self.toggle(Toggle::Shader, cx);
-        rows.push(self.item("Shader effect", "Post-process the terminal with a shader (F12 switches it too)", control, Some(Slot::Toggle(Toggle::Shader)), cx));
+        rows.push(self.item("Shader effect", "Press F12 to toggle the effect", control, Some(Slot::Toggle(Toggle::Shader)), cx));
         // Three of them, each applied to what the one before it draws.
         for (n, (label, unset)) in [("Shader", "An effect that comes with Beacon, or a GLSL file of your own"), ("Second shader", "Another, applied on top of the first"), ("Third shader", "And one more, applied on top of those")].into_iter().enumerate() {
+            if n > 0 && !self.full_page() {
+                break;
+            }
             let control = self.dropdown(Drop::Shader(n), cx);
             // The effect chosen says what it does.
             let about = cx.config.window.shader_slots()[n].and_then(|file| crate::effects::named(file)).flatten().map_or(unset, |e| e.about);
@@ -1666,16 +1749,26 @@ impl Settings {
         let mut rows = vec![Self::heading("Text colours", cx), Self::listing(cx), Self::note("Programs choose among these sixteen colours; which one a folder or a link gets is the program's choice", cx)];
         let control = self.slider(Slider::Contrast, false, cx);
         rows.push(self.item("Keep text readable", "Text too close in colour to what it is on is made darker or lighter; 4.5 to 1 reads well", control, Some(Slot::Slider(Slider::Contrast)), cx));
-        // The sixteen colours programs print text in: eight to a row,
+        // The sixteen colours programs print text in,
         // each a tile that opens its colour under the row.
         for (line, title) in ["Normal", "Bright"].into_iter().enumerate() {
             let first = TEXT_COLORS + line * 8;
+            let compact = cx.window.0 < 800.0 * s;
+            let mut grid = ui::col().gap(8.0 * s);
             let mut tiles = ui::row().gap(8.0 * s);
             let mut words = format!("text colours palette ansi sixteen font folders directories files links errors warnings {title}");
             for i in first..first + 8 {
                 let (name, open, changed) = (color_name(i), self.color_open == Some(i), color_set(i, cx.config));
                 words.push(' ');
                 words.push_str(&name);
+                if !self.query.is_empty() {
+                    words.push(' ');
+                    words.push_str(&color_path(i).join("."));
+                }
+                if compact && i == first + 4 {
+                    grid = grid.child(tiles);
+                    tiles = ui::row().gap(8.0 * s);
+                }
                 // Shown as text on the terminal background, as it will be used.
                 let sample = ui::row().h(30.0 * s).center().radius(5.0 * s).bg(ui::rgb(t.term_bg)).gap(6.0 * s).child(El::default().w(10.0 * s).h(10.0 * s).radius(5.0 * s).bg(ui::rgb(color_now(i, t)))).child(ui::text("Abc", 12.0 * s, ui::rgb(color_now(i, t))).font(Font::Mono));
                 let label = name.strip_prefix("Bright ").map_or(name.clone(), action_label);
@@ -1688,8 +1781,8 @@ impl Settings {
                 let tile = ui::col().id(self.id(Ctl::Swatch(i))).grow().pad(4.0 * s, 4.0 * s).gap(3.0 * s).radius(7.0 * s).hover_bg(t.hover_strong).border(if open { 2.0 } else { 1.0 }, if open { t.accent } else { t.panel_border }).child(sample).child(caption).child(usual);
                 tiles = tiles.child(tile);
             }
-            let h = 120.0 * s;
-            let card = ui::col().h(h - 6.0 * s).pad(14.0 * s, 9.0 * s).gap(7.0 * s).radius(8.0 * s).bg(t.raised).border(1.0, t.panel_border).child(ui::text(title, 12.0 * s, t.text)).child(tiles);
+            let h = if compact { 204.0 } else { 120.0 } * s;
+            let card = ui::col().h(h - 6.0 * s).pad(14.0 * s, 9.0 * s).gap(7.0 * s).radius(8.0 * s).bg(t.raised).border(1.0, t.panel_border).child(ui::text(title, 12.0 * s, t.text)).child(grid.child(tiles));
             rows.push(Row { h, el: ui::col().h(h).child(card), words, heading: false, ids: self.ids() });
             if let Some(i) = self.color_open.filter(|i| (first..first + 8).contains(i)) {
                 let control = self.color_control(i, cx);
@@ -1717,11 +1810,15 @@ impl Settings {
         let ink = |n: usize| ui::rgb(t.palette[n]);
         let word = |text: &str, color: ui::Color| ui::text(text, 12.5 * s, color).font(Font::Mono);
         let plain = ui::rgb(t.term_fg);
-        let lines = [
+        let mut lines = [
             vec![("~/app", ink(4)), (" $ ", ink(2)), ("ls", plain)],
             vec![("src/", ink(12)), ("  docs/", ink(12)), ("  build.exe", ink(10)), ("  latest", ink(14)), (" -> ", ink(8)), ("build.exe", ink(10)), ("  logo.png", ink(13)), ("  notes.txt", plain)],
             vec![("error:", ink(9)), (" no such file", plain), ("   warning:", ink(11)), (" unused", plain), ("   # a comment", ink(8))],
         ];
+        if cx.window.0 < 820.0 * s {
+            lines[1].truncate(4);
+            lines[2].truncate(4);
+        }
         let h = 92.0 * s;
         let card = ui::col().h(h - 6.0 * s).pad(16.0 * s, 10.0 * s).gap(5.0 * s).radius(8.0 * s).bg(ui::rgb(t.term_bg)).border(1.0, t.panel_border).children(lines.into_iter().map(|line| ui::row().children(line.into_iter().map(|(text, color)| word(text, color)))));
         Row { h, el: ui::col().h(h).child(card), words: "text colours folders directories files links errors warnings preview listing".into(), heading: false, ids: (0, 0) }
@@ -1792,6 +1889,9 @@ impl Settings {
             .child(ui::row().h(line).child(ui::text("0O 1lI| {}[]() -> => != <= \u{11f}\u{15f}\u{131} \u{65e5}\u{672c}\u{8a9e}", px, colour(3)).font(Font::Mono).truncate()));
         let height = line * 2.0 + 34.0 * s;
         rows.push(Row { h: height, el: ui::col().h(height).child(sample), words: "font sample preview".into(), heading: false, ids: self.ids() });
+        if !self.full_page() {
+            return rows;
+        }
         rows.push(Self::heading("Interface", cx));
         self.choice(Drop::InterfaceFont, "Font", "Used for tabs, menus and this dialog", &mut rows, cx);
         rows
@@ -1799,14 +1899,18 @@ impl Settings {
 
     fn terminal(&mut self, cx: &Cx<'_>) -> Vec<Row> {
         let mut rows = vec![Self::heading("Shell", cx)];
-        self.choice(Drop::Shell, "Shell", "What each new tab and pane starts. Pick one, or type a command", &mut rows, cx);
+        self.choice(Drop::Shell, "Shell", "Choose a shell or type a command for new tabs", &mut rows, cx);
         let control = self.toggle(Toggle::Integration, cx);
-        rows.push(self.item("Follow the shell's directory", "Shells tell Beacon where they are, so new panes and agents start there, and mark their prompts to jump between. For new shells", control, Some(Slot::Toggle(Toggle::Integration)), cx));
+        rows.push(self.item("Follow the shell's directory", "New panes and agents inherit the current folder. Enables prompt navigation in new shells.", control, Some(Slot::Toggle(Toggle::Integration)), cx));
         rows.push(Self::heading("Cursor", cx));
         let control = self.choices_of(Choice::Cursor, cx);
-        rows.push(self.item("Shape", "How the cursor looks until a program asks for another shape", control, Some(Slot::Choice(Choice::Cursor)), cx));
+        rows.push(self.item("Shape", "Programs can override this shape", control, Some(Slot::Choice(Choice::Cursor)), cx));
         let control = self.toggle(Toggle::Blink, cx);
         rows.push(self.item("Blink", "The cursor blinks while the pane has the keyboard", control, Some(Slot::Toggle(Toggle::Blink)), cx));
+        if !self.full_page() {
+            self.persistence(&mut rows, cx);
+            return rows;
+        }
         rows.push(Self::heading("History", cx));
         let control = self.choices_of(Choice::Scrollback, cx);
         rows.push(self.item("Scrollback", "Lines each pane keeps to scroll back through", control, Some(Slot::Choice(Choice::Scrollback)), cx));
@@ -1819,25 +1923,30 @@ impl Settings {
         rows
     }
 
+    fn persistence(&mut self, rows: &mut Vec<Row>, cx: &Cx<'_>) {
+        rows.push(Self::heading("Sessions", cx));
+        let control = self.toggle(Toggle::Persist, cx);
+        rows.push(self.item("Keep shells running", "Restore running shells when you reopen Beacon", control, Some(Slot::Toggle(Toggle::Persist)), cx));
+        rows.push(Self::note("Applies to shells started from now on. Closing a tab or pane still ends its shell.", cx));
+    }
+
     fn sessions(&mut self, cx: &Cx<'_>) -> Vec<Row> {
         let s = cx.s;
         // The file's layouts, unless one of them is being typed into.
         if !matches!(self.focus, Some((Field::LayoutName(_) | Field::TabDir(..) | Field::TabCommand(..), _))) {
             self.layouts = cx.config.layout.clone();
         }
-        let mut rows = vec![Self::heading("Sessions", cx)];
-        let control = self.toggle(Toggle::Persist, cx);
-        rows.push(self.item("Keep shells running", "Closing the window leaves shells running; the next window brings them back", control, Some(Slot::Toggle(Toggle::Persist)), cx));
-        rows.push(Self::note("Applies to shells started from now on. Closing a tab or pane still ends its shell.", cx));
+        let mut rows = Vec::new();
+        self.persistence(&mut rows, cx);
         rows.push(Self::heading("Layouts", cx));
         rows.push(Self::note("A new session of a layout\u{2019}s name opens with its tabs: from the list of sessions, or beacon --session <name>.", cx));
         for n in 0..self.layouts.len() {
             let tabs = self.layouts[n].tabs.len();
-            let name = ui::row().gap(8.0 * s).child(self.field(Field::LayoutName(n), 200.0 * s, "a name, such as api", None, cx)).child(self.button(Ctl::LayoutTabAdd(n), "Add a tab", cx)).child(self.button(Ctl::LayoutDelete(n), "Delete", cx));
+            let name = ui::row().gap(8.0 * s).child(self.field(Field::LayoutName(n), if cx.window.0 < 720.0 * s { 150.0 } else { 200.0 } * s, "a name, such as api", None, cx)).child(self.button(Ctl::LayoutTabAdd(n), "Add a tab", cx)).child(self.button(Ctl::LayoutDelete(n), "Delete", cx));
             let about = if tabs == 1 { "A session of this name starts with 1 tab".to_string() } else { format!("A session of this name starts with {tabs} tabs") };
             rows.push(self.item("Layout", &about, name, None, cx));
             for m in 0..tabs {
-                let tab = ui::row().gap(8.0 * s).child(self.field(Field::TabDir(n, m), 210.0 * s, "where: a folder, ~ for home", None, cx)).child(self.field(Field::TabCommand(n, m), 170.0 * s, "runs: the shell", None, cx)).child(self.icon_button(Ctl::LayoutTabRemove(n, m), "\u{E711}", cx));
+                let tab = ui::row().gap(8.0 * s).child(self.field(Field::TabDir(n, m), if cx.window.0 < 720.0 * s { 150.0 } else { 210.0 } * s, "where: a folder, ~ for home", None, cx)).child(self.field(Field::TabCommand(n, m), 170.0 * s, "runs: the shell", None, cx)).child(self.icon_button(Ctl::LayoutTabRemove(n, m), "\u{E711}", cx));
                 rows.push(self.item(&format!("Tab {}", m + 1), "", tab, None, cx));
             }
         }
@@ -1983,11 +2092,25 @@ impl Settings {
         let searching = !self.query.trim().is_empty();
 
         // Left: the name, the search box and the pages.
-        let search = self.field(Field::Search, 172.0 * s, "Search settings", Some("\u{E721}"), cx);
+        let search = self.field(Field::Search, 172.0 * s, "Search all settings", Some("\u{E721}"), cx);
         let mut side = ui::col().w(196.0 * s).pad(12.0 * s, 4.0 * s).gap(2.0 * s).child(search).child(El::default().h(8.0 * s));
-        for (page, label, glyph, _) in PAGES {
+        let mut modes = ui::row().h(34.0 * s).pad(3.0 * s, 0.0).gap(2.0 * s).radius(8.0 * s).bg(t.panel).border(1.0, t.panel_border);
+        for (advanced, label) in [(false, "Simple"), (true, "Advanced")] {
+            let on = self.advanced == advanced;
+            let button = ui::row().id(self.id(Ctl::Advanced(advanced))).grow().center().h(28.0 * s).radius(6.0 * s)
+                .child(ui::text(label, 12.0 * s, if on { t.text } else { t.text_dim }));
+            modes = modes.child(if on { button.bg(t.selected).border(1.0, t.accent) } else { button.hover_bg(t.hover) });
+        }
+        side = side.child(modes).child(El::default().h(10.0 * s));
+        let advanced = self.advanced;
+        let pages = PAGES.into_iter().filter(|(page, ..)| advanced || page.simple_description().is_some());
+        let footer_h = if height < 460.0 * s { 0.0 } else { 40.0 };
+        let nav_h = ((height / s - 166.0 - footer_h) / 8.0 - 2.0).clamp(27.0, 36.0);
+        for (page, label, glyph, _) in pages.clone() {
             let on = page == self.page && !searching;
-            let mut item = ui::row().id(self.id(Ctl::Page(page))).h(34.0 * s).pad(10.0 * s, 0.0).gap(11.0 * s).radius(6.0 * s).child(ui::text(glyph, 13.0 * s, if on { t.accent } else { t.text_dim }).font(Font::Icons)).child(ui::text(label, 13.0 * s, if on { t.text } else { t.text_dim }));
+            let mut item = ui::row().id(self.id(Ctl::Page(page))).h(nav_h * s).pad(4.0 * s, 0.0).gap(8.0 * s).radius(6.0 * s)
+                .child(El::default().w(3.0 * s).h(16.0 * s).radius(1.5 * s).bg(if on { t.accent } else { [0.0; 4] }))
+                .child(ui::text(glyph, 13.0 * s, if on { t.accent } else { t.text_dim }).font(Font::Icons)).child(ui::text(label, 13.0 * s, if on { t.text } else { t.text_dim }));
             item = if on { item.bg(t.selected) } else { item.hover_bg(t.hover).hover_fg(t.text) };
             side = side.child(item);
         }
@@ -2005,6 +2128,7 @@ impl Settings {
             (rows, "Search", about)
         } else {
             let (_, title, _, about) = PAGES.iter().find(|(p, ..)| *p == self.page).copied().unwrap_or(PAGES[0]);
+            let about = if advanced { about } else { self.page.simple_description().unwrap_or(about) };
             (self.page_rows(self.page, cx), title, about.to_string())
         };
         // The page is as tall as its rows, and shown through a window
@@ -2023,8 +2147,8 @@ impl Settings {
         }
         // What Tab steps through: the search box and the pages, the
         // controls of the rows, then the buttons at the bottom and top.
-        let mut order = vec![Ctl::Field(Field::Search)];
-        order.extend(PAGES.iter().map(|(page, ..)| Ctl::Page(*page)));
+        let mut order = vec![Ctl::Field(Field::Search), Ctl::Advanced(false), Ctl::Advanced(true)];
+        order.extend(pages.map(|(page, ..)| Ctl::Page(page)));
         if searching {
             order.push(Ctl::ClearSearch);
         }
@@ -2046,7 +2170,21 @@ impl Settings {
         }
         self.scroll = self.scroll.clamp(0.0, furthest).round();
         self.extent = (total, room);
-        let content = ui::col().grow().scroll(self.scroll).child(El::default().h(edge)).children(rows.into_iter().map(|r| r.el)).child(El::default().h(edge));
+        // Keep the complete keyboard order and scroll extent, but send only
+        // visible rows to the layout engine. Preserve partially clipped rows.
+        let mut top = edge;
+        let mut content = ui::col().grow().scroll(self.scroll);
+        let mut first = true;
+        for row in rows {
+            if top >= self.scroll + room { break; }
+            if top + row.h > self.scroll {
+                if std::mem::take(&mut first) {
+                    content = content.child(El::default().h(top));
+                }
+                content = content.child(row.el);
+            }
+            top += row.h;
+        }
         // The scroll bar: click or drag anywhere on it.
         let mut bar = ui::col().w(10.0 * s).h(room);
         if furthest > 0.0 {
@@ -2059,18 +2197,19 @@ impl Settings {
         let body = ui::row().grow().child(El::default().w(22.0 * s)).child(content.fill_h()).child(El::default().w(6.0 * s)).child(ui::col().fill_h().child(bar)).child(El::default().w(6.0 * s));
 
         let close = ui::row().id(self.id(Ctl::Close)).w(30.0 * s).h(30.0 * s).center().radius(6.0 * s).hover_bg(t.hover_strong).hover_fg(t.text).child(ui::text("\u{E8BB}", 10.0 * s, t.text_dim).font(Font::Icons));
-        let mut heading = ui::row().h(64.0 * s).pad(24.0 * s, 0.0).gap(12.0 * s).child(ui::col().gap(4.0 * s).child(ui::text(title, 17.0 * s, t.text).bold()).child(ui::text(about, 11.5 * s, t.text_dim)));
+        let mut heading = ui::row().h(64.0 * s).pad(24.0 * s, 0.0).gap(12.0 * s).child(ui::col().grow().gap(4.0 * s).child(ui::text(title, 20.0 * s, t.text).bold()).child(ui::row().child(ui::text(about, 11.5 * s, t.text_dim).truncate())));
         if searching {
             heading = heading.child(self.button(Ctl::ClearSearch, "Clear search", cx));
         }
-        let header = heading.child(ui::spacer()).child(close);
+        let header = heading.child(close);
         let show = self.button(Ctl::ShowFile, "Show in folder", cx);
         let footer = ui::row().h(40.0 * s).pad(24.0 * s, 0.0).gap(8.0 * s).child(ui::text("\u{E73E}", 10.0 * s, t.accent).font(Font::Icons)).child(ui::text("Saved as you go to", 11.0 * s, t.text_dim)).child(ui::text(cx.file, 11.0 * s, t.text_dim).font(Font::Mono).truncate()).child(ui::spacer()).child(show);
 
         let line = || El::default().bg(t.panel_border);
         let brand = ui::row().h(64.0 * s).pad(22.0 * s, 0.0).gap(10.0 * s).child(ui::text("\u{E713}", 15.0 * s, t.accent).font(Font::Icons)).child(ui::text("Settings", 15.0 * s, t.text).bold());
         let version = ui::row().h(40.0 * s).pad(22.0 * s, 0.0).child(ui::text(concat!("Beacon ", env!("CARGO_PKG_VERSION")), 11.0 * s, t.text_dim));
-        let left = ui::col().bg(t.sunken).child(brand).child(side.grow()).child(version);
+        let left = ui::col().bg(t.sunken).child(brand).child(side.grow());
+        let left = if footer_h > 0.0 { left.child(version) } else { left };
         let right = ui::col().grow().child(header).child(line().h(1.0)).child(body).child(line().h(1.0)).child(footer);
         let panel = ui::row().id(panel_id).w(width).h(height).bg(t.panel).border(1.0, t.panel_border).child(left.fill_h()).child(line().w(1.0).fill_h()).child(right.fill_h());
         let root = ui::col().child(panel);
@@ -2115,7 +2254,7 @@ mod tests {
             let config = Config::default();
             let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
             let mut rig = Rig {
-                st: Settings::new(),
+                st: Settings { advanced: true, ..Settings::new() },
                 theme: config.theme(),
                 bindings: keys::Keymap::new(&config.keys).0.bindings(),
                 config,
@@ -2404,6 +2543,52 @@ mod tests {
         rig.load("[window]\nshader-file = \"builtin:glow\"\n");
         assert_eq!(first(&rig), "Old monitor");
         assert_eq!(Drop::Shader(1).options(&cx!(rig))[0].0, "None");
+    }
+
+    #[test]
+    fn simple_and_advanced_share_settings_and_search() {
+        let mut rig = Rig::new();
+        rig.st = Settings::new();
+        rig.load("[window]\ntab-opacity = 0.45\n");
+        assert!(rig.shown(Ctl::Theme(0)));
+        assert!(!rig.st.order.contains(&Ctl::Slider(Slider::TabOpacity)));
+        assert!(!rig.st.order.contains(&Ctl::Page(Page::Profiles)));
+        rig.click(Ctl::DropOpen(Drop::Shader(0)));
+        rig.key(Some(KeyCode::KeyF), ModifiersState::CONTROL, None, None);
+        assert!(rig.st.open.is_none() && matches!(rig.st.focus, Some((Field::Search, _))));
+        rig.type_text("window.tab-opacity");
+        assert!(rig.shown(Ctl::Slider(Slider::TabOpacity)));
+        assert_eq!(rig.click(Ctl::Reset(Slot::Slider(Slider::TabOpacity))), vec![unset(&["window", "tab-opacity"])]);
+        rig.click(Ctl::ClearSearch);
+        rig.click(Ctl::Page(Page::Terminal));
+        assert_eq!(rig.click(Ctl::Toggle(Toggle::Persist)), vec![set(&["session", "persist"], true)]);
+        assert!(rig.click(Ctl::Advanced(true)).is_empty());
+        assert_eq!(rig.st.page, Page::Terminal);
+        assert!(rig.st.order.contains(&Ctl::Toggle(Toggle::Updates)));
+        for (page, ..) in PAGES {
+            assert!(rig.shown(Ctl::Page(page)));
+        }
+        rig.click(Ctl::Page(Page::Profiles));
+        rig.click(Ctl::Advanced(false));
+        assert!(rig.shown(Ctl::Theme(0)));
+        assert_eq!(rig.config.window.tab_opacity, 0.45);
+    }
+
+    #[test]
+    fn compact_navigation_and_theme_cards_fit_at_minimum_size() {
+        let mut rig = Rig::new();
+        for scale in [1.0, 1.25, 2.0] {
+            let mut cx = cx!(rig);
+            cx.s = scale;
+            cx.window = (640.0 * scale, 420.0 * scale);
+            let tree = rig.st.tree(&cx);
+            rig.frame = ui::render(&tree, cx.window, None, &mut rig.glyphs, &mut Vec::new());
+            let rect = |ctl| rig.frame.rect(rig.st.id_of(ctl).unwrap()).unwrap();
+            let last = rect(Ctl::Page(Page::Keys));
+            assert!(last.y + last.h <= 420.0 * scale);
+            assert!(rect(Ctl::Theme(2)).y > rect(Ctl::Theme(0)).y);
+            assert!(rect(Ctl::Theme(1)).w > 150.0 * scale);
+        }
     }
 
     #[test]

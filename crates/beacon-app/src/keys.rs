@@ -137,6 +137,10 @@ const ACTIONS: &[(&str, Action)] = &[
     ("detach", Action::Detach),
     ("move-tab", Action::MoveTab),
     ("rename-tab", Action::RenameTab),
+    ("tab-list", Action::TabList),
+    ("vertical-tabs", Action::VerticalTabs),
+    ("scroll-bottom", Action::ScrollBottom),
+    ("copy-directory", Action::CopyDirectory),
 ];
 
 /// Bindings in effect when the config file says nothing.

@@ -147,7 +147,7 @@ impl Painter {
 
         let (cells, text, selection) = (&mut self.cells, &mut self.text, self.selection);
         frame.for_each_cell(|c| {
-            if c.text.is_empty() && c.bg.is_none() && c.style == CellStyle::default() && !c.selected {
+            if (c.text.is_empty() || c.text == " ") && c.bg.is_none() && c.style == CellStyle::default() && !c.selected {
                 return;
             }
             // Selected cells get the selection colour behind their own text colour.
@@ -164,17 +164,40 @@ impl Painter {
             let bg = if c.style.inverse { Some(c.fg.unwrap_or(default_fg)) } else { c.bg };
             if let Some(bg) = bg {
                 let (x, y) = pos(c);
-                self.instances.push(solid(x, y, m.w, m.h, rgba(bg)));
+                // A selection or a solid terminal row needs one rectangle per
+                // contiguous colour run. Gaps and row boundaries end the run.
+                let color = rgba(bg);
+                if let Some(last) = self.instances.last_mut()
+                    && last.pos[1] == y && last.pos[0] + last.size[0] == x && last.color == color
+                {
+                    last.size[0] += m.w;
+                } else {
+                    self.instances.push(solid(x, y, m.w, m.h, color));
+                }
             }
         }
 
+        // Most neighbouring characters share their colours. Contrast
+        // correction involves several power functions and a binary search.
+        let mut previous = None;
         // Pass 2: text and decorations.
         for c in &self.cells {
             let (x, y) = pos(c);
             let s = c.style;
             let text = &self.text[c.text.clone()];
             let (ink, behind) = if s.inverse { (c.bg.unwrap_or(default_bg), c.fg.unwrap_or(default_fg)) } else { (c.fg.unwrap_or(default_fg), c.bg.unwrap_or(default_bg)) };
-            let mut fg = rgba(if self.min_contrast > 1.0 && !is_shape(text) { readable(ink, behind, self.min_contrast) } else { ink });
+            if (s.invisible || text.is_empty() || text == " ") && s.underline == Underline::None && !s.strikethrough && !s.overline {
+                continue;
+            }
+            let mut fg = if self.min_contrast <= 1.0 || is_shape(text) {
+                rgba(ink)
+            } else if let Some((a, b, fg)) = previous && (a, b) == (ink, behind) {
+                fg
+            } else {
+                let fg = rgba(readable(ink, behind, self.min_contrast));
+                previous = Some((ink, behind, fg));
+                fg
+            };
             if s.faint {
                 fg[3] = 0.5;
             }
@@ -248,6 +271,25 @@ mod contrast_tests {
 
     fn rgb(v: u32) -> Rgb {
         Rgb { r: (v >> 16) as u8, g: (v >> 8) as u8, b: v as u8 }
+    }
+
+    #[test]
+    fn solid_cells_batch_by_colour_and_row_without_covering_gaps() {
+        let mut term = beacon_vt::Terminal::new(100, 4).unwrap();
+        term.write(b"\x1b[?25l\x1b[41m");
+        term.write(&[b' '; 80]);
+        term.write(b"\x1b[0m \x1b[41m  \x1b[42m   \r\n   \x1b[0m");
+        let mut frame = RenderState::new().unwrap();
+        frame.update(&term).unwrap();
+        let mut painter = Painter::new(14.0, Fonts::platform_default());
+        painter.paint(&mut frame, [4.0, 6.0]).unwrap();
+        let m = painter.glyphs.metrics;
+        let rects = &painter.instances;
+        assert_eq!(rects.len(), 4);
+        assert_eq!(rects[0].size, [80.0 * m.w, m.h]);
+        assert_eq!(rects[1].pos, [4.0 + 81.0 * m.w, 6.0]);
+        assert_ne!(rects[1].color, rects[2].color);
+        assert_eq!(rects[3].pos, [4.0, 6.0 + m.h]);
     }
 
     #[test]

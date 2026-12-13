@@ -104,16 +104,16 @@ fn han_locale(locale: &str) -> String {
     }
 }
 
-#[derive(Hash, PartialEq, Eq)]
-struct CellKey {
-    text: String,
-    bold: bool,
-    italic: bool,
+// One cache per combination of bold and italic. ASCII cells are indexed
+// directly. Other graphemes only need an owned string on a cache miss.
+#[derive(Default)]
+struct CellCache {
+    ascii: Vec<Option<Vec<GlyphQuad>>>,
+    other: HashMap<String, Vec<GlyphQuad>>,
 }
 
 #[derive(Hash, PartialEq, Eq)]
-struct RunKey {
-    text: String,
+struct RunStyle {
     font: Font,
     px_bits: u32,
     bold: bool,
@@ -142,8 +142,8 @@ pub struct Glyphs {
     font_px: f32,
     families: Fonts,
     pub metrics: CellMetrics,
-    cells: HashMap<CellKey, Vec<GlyphQuad>>,
-    runs: HashMap<RunKey, Run>,
+    cells: [CellCache; 4],
+    runs: HashMap<RunStyle, HashMap<String, Run>>,
     /// How far down a run of each font, size and weight is moved to sit
     /// in the middle of its line: see `lift`.
     lifts: HashMap<(Font, u32, bool), f32>,
@@ -192,7 +192,7 @@ impl Glyphs {
             font_px,
             families,
             metrics: CellMetrics { w: w.round(), h: cell_h, baseline: baseline.round(), line: (font_px / 14.0).round().max(1.0) },
-            cells: HashMap::new(),
+            cells: Default::default(),
             runs: HashMap::new(),
             lifts: HashMap::new(),
             rasters: HashMap::new(),
@@ -236,7 +236,7 @@ impl Glyphs {
         let on = false && on;
         if on != self.subpixel {
             self.subpixel = on;
-            self.cells.clear();
+            self.cells = Default::default();
             self.runs.clear();
             self.lifts.clear();
             self.rasters.clear();
@@ -385,34 +385,45 @@ impl Glyphs {
         Some(Raster { left: image.placement.left, top: image.placement.top, w, h, uv: Self::uv(ax, ay, w, h), kind })
     }
 
-    fn rasterize_cell(&mut self, key: &CellKey) -> Vec<GlyphQuad> {
+    fn rasterize_cell(&mut self, text: &str, bold: bool, italic: bool) -> Vec<GlyphQuad> {
         // Box drawing and blocks: our own cell-sized sprites.
         let m = self.metrics;
-        let mut chars = key.text.chars();
+        let mut chars = text.chars();
         if let (Some(ch), None) = (chars.next(), chars.next())
             && let Some(mask) = sprites::sprite(ch, m.w as u32, m.h as u32, m.line as u32)
         {
             return self.insert_mask(&mask, m.w as u32, m.h as u32).into_iter().collect();
         }
-        self.shape_raster(&key.text, Font::Mono, key.bold, key.italic, self.font_px, m.h, Some(m.baseline)).0
+        self.shape_raster(text, Font::Mono, bold, italic, self.font_px, m.h, Some(m.baseline)).0
     }
 
     /// Append the quads for a terminal cell's `text` at pixel (x, y).
     #[allow(clippy::too_many_arguments)]
     pub fn push(&mut self, text: &str, bold: bool, italic: bool, x: f32, y: f32, color: [f32; 4], out: &mut Vec<Instance>) {
-        let key = CellKey { text: text.to_string(), bold, italic };
-        if !self.cells.contains_key(&key) {
-            let quads = self.rasterize_cell(&key);
-            self.cells.insert(CellKey { text: text.to_string(), bold, italic }, quads);
-        }
-        for q in &self.cells[&key] {
+        let style = usize::from(bold) + 2 * usize::from(italic);
+        let quads = if let [byte] = text.as_bytes() {
+            let i = *byte as usize;
+            if self.cells[style].ascii.is_empty() {
+                self.cells[style].ascii.resize_with(128, || None);
+            }
+            if self.cells[style].ascii[i].is_none() {
+                self.cells[style].ascii[i] = Some(self.rasterize_cell(text, bold, italic));
+            }
+            self.cells[style].ascii[i].as_ref().unwrap()
+        } else if let Some(hit) = self.cells[style].other.get(text) {
+            hit
+        } else {
+            let quads = self.rasterize_cell(text, bold, italic);
+            self.cells[style].other.entry(text.to_owned()).or_insert(quads)
+        };
+        for q in quads {
             out.push(Instance { pos: [x + q.dx, y + q.dy], size: [q.w, q.h], uv_pos: [q.uv[0], q.uv[1]], uv_size: [q.uv[2], q.uv[3]], color, kind: q.kind, clip: crate::NO_CLIP });
         }
     }
 
     fn run(&mut self, text: &str, font: Font, px: f32, bold: bool) -> &Run {
-        let key = RunKey { text: text.to_string(), font, px_bits: px.to_bits(), bold };
-        if !self.runs.contains_key(&key) {
+        let key = RunStyle { font, px_bits: px.to_bits(), bold };
+        if !self.runs.get(&key).is_some_and(|runs| runs.contains_key(text)) {
             let height = (px * 1.35).round();
             let (mut quads, width) = self.shape_raster(text, font, bold, false, px, height, None);
             // An icon is centred by what it draws, text by its letters.
@@ -420,9 +431,14 @@ impl Glyphs {
             for q in &mut quads {
                 q.dy += lift;
             }
-            self.runs.insert(RunKey { text: text.to_string(), font, px_bits: px.to_bits(), bold }, Run { quads, width: width.ceil(), height });
+            let runs = self.runs.entry(key).or_default();
+            // Changing titles and input fields can generate unlimited unique runs.
+            if runs.len() >= 2048 {
+                runs.clear();
+            }
+            return runs.entry(text.to_owned()).or_insert(Run { quads, width: width.ceil(), height });
         }
-        &self.runs[&key]
+        &self.runs[&key][text]
     }
 
     /// How far down to move text of this font so that its letters sit in
@@ -485,6 +501,28 @@ fn centring(quads: &[GlyphQuad], height: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::han_locale;
+
+    #[test]
+    fn cell_cache_keeps_styles_and_graphemes_separate() {
+        use super::*;
+        let mut g = Glyphs::new(14.0, Fonts::platform_default());
+        for bold in [false, true] {
+            for italic in [false, true] {
+                for text in ["A", "界", "e\u{301}", "─"] {
+                    let draw = |g: &mut Glyphs| {
+                        let mut out = Vec::new();
+                        g.push(text, bold, italic, 0.0, 0.0, [1.0; 4], &mut out);
+                        out.into_iter().map(|q| (q.pos, q.size, q.uv_pos)).collect::<Vec<_>>()
+                    };
+                    assert_eq!(draw(&mut g), draw(&mut g));
+                }
+            }
+        }
+        for cache in &g.cells {
+            assert!(cache.ascii[b'A' as usize].is_some());
+            assert_eq!(cache.other.len(), 3);
+        }
+    }
 
     #[test]
     fn letters_and_icons_sit_in_the_middle_of_their_line() {

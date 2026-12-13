@@ -77,6 +77,28 @@ impl<T> Node<T> {
         }
     }
 
+    // Common input and layout queries should not allocate a list of all panes.
+    fn find(&self, test: &impl Fn(PaneId, Rect) -> bool) -> Option<(PaneId, Rect, &T)> {
+        match self {
+            Node::Leaf { id, rect, item } => test(*id, *rect).then_some((*id, *rect, item)),
+            Node::Split { a, b, .. } => a.find(test).or_else(|| b.find(test)),
+        }
+    }
+
+    fn get_mut(&mut self, target: PaneId) -> Option<&mut T> {
+        match self {
+            Node::Leaf { id, item, .. } => (*id == target).then_some(item),
+            Node::Split { a, b, .. } => a.get_mut(target).or_else(|| b.get_mut(target)),
+        }
+    }
+
+    fn fold<R>(&self, map: &impl Fn(&T) -> R, join: &impl Fn(R, R) -> R) -> R {
+        match self {
+            Node::Leaf { item, .. } => map(item),
+            Node::Split { a, b, .. } => join(a.fold(map, join), b.fold(map, join)),
+        }
+    }
+
     fn leaves<'a>(&'a self, out: &mut Vec<(PaneId, Rect, &'a T)>) {
         match self {
             Node::Leaf { id, rect, item } => out.push((*id, *rect, item)),
@@ -258,23 +280,27 @@ impl<T> Tree<T> {
     }
 
     pub fn len(&self) -> usize {
-        self.leaves().len()
+        self.root.as_ref().map_or(0, |root| root.fold(&|_| 1, &std::ops::Add::add))
+    }
+
+    pub fn maximum<R: Ord>(&self, map: impl Fn(&T) -> R) -> Option<R> {
+        self.root.as_ref().map(|root| root.fold(&map, &std::cmp::max))
     }
 
     pub fn get(&self, id: PaneId) -> Option<&T> {
-        self.leaves().into_iter().find(|(i, ..)| *i == id).map(|(.., item)| item)
+        self.root.as_ref()?.find(&|i, _| i == id).map(|(.., item)| item)
     }
 
     pub fn get_mut(&mut self, id: PaneId) -> Option<&mut T> {
-        self.leaves_mut().into_iter().find(|(i, ..)| *i == id).map(|(.., item)| item)
+        self.root.as_mut()?.get_mut(id)
     }
 
     pub fn rect_of(&self, id: PaneId) -> Option<Rect> {
-        self.leaves().into_iter().find(|(i, ..)| *i == id).map(|(_, rect, _)| rect)
+        self.root.as_ref()?.find(&|i, _| i == id).map(|(_, rect, _)| rect)
     }
 
     pub fn first(&self) -> Option<PaneId> {
-        self.leaves().first().map(|(id, ..)| *id)
+        self.root.as_ref()?.find(&|_, _| true).map(|(id, ..)| id)
     }
 
     pub fn dividers(&self) -> Vec<Divider> {
@@ -305,7 +331,7 @@ impl<T> Tree<T> {
 
     /// The pane containing a point.
     pub fn pane_at(&self, x: f32, y: f32) -> Option<PaneId> {
-        self.leaves().into_iter().find(|(_, r, _)| r.contains(x, y)).map(|(id, ..)| id)
+        self.root.as_ref()?.find(&|_, r| r.contains(x, y)).map(|(id, ..)| id)
     }
 
     /// The divider within `slop` pixels of a point.

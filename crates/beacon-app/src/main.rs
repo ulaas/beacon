@@ -17,6 +17,8 @@
 //! Settings come from the config file (see config.example.toml);
 //! `--config <file>` picks another one and `--config-path` prints the
 //! default location. These flags override the file:
+//!   --vertical-tabs             open the workspace sidebar
+//!   --no-status-bar             hide the terminal status bar
 //!   --opacity 0.0..1.0           window and terminal background opacity
 //!   --tab-opacity 0.0..1.0       opacity of the active tab's highlight
 //!   --backdrop none|mica|acrylic|tabbed   what the OS draws behind it (Windows 11)
@@ -740,6 +742,22 @@ impl App {
         }
         match action {
             Action::TogglePalette => g.shell.toggle_palette(),
+            Action::TabList => g.shell.tab_list(),
+            Action::VerticalTabs => g.shell.toggle_vertical_tabs(),
+            Action::PickPane(id) => g.shell.pick_pane(id),
+            Action::ScrollBottom => {
+                if let Some(session) = g.shell.active_session() {
+                    session.term.scroll_to_bottom();
+                }
+            }
+            Action::CopyDirectory => {
+                if let Some(dir) = g.shell.current_directory() {
+                    match arboard::Clipboard::new().and_then(|mut c| c.set_text(dir)) {
+                        Ok(()) => g.shell.notify("Folder path copied", false),
+                        Err(e) => g.shell.notify(&format!("Cannot copy the folder path: {e}"), true),
+                    }
+                }
+            }
             Action::NextTab => g.shell.next_tab(1),
             Action::PrevTab => g.shell.next_tab(-1),
             Action::ToggleShader => g.shell.shader_on = !g.shell.shader_on,
@@ -801,7 +819,7 @@ impl App {
                     g.shell.start_agent(&name);
                 }
             }
-            Action::ToggleSidebar => g.shell.sidebar = !g.shell.sidebar,
+            Action::ToggleSidebar => g.shell.toggle_agents(),
             Action::Find => g.shell.open_find(),
             Action::FindOlder => g.shell.find_step(true),
             Action::FindNewer => g.shell.find_step(false),
@@ -1120,6 +1138,11 @@ impl App {
                 self.modifiers = m.state();
                 // Holding Ctrl shows the link under the pointer, without a move.
                 let was = g.shell.over_link();
+                if g.shell.tab_drag.is_some() {
+                    g.window.set_cursor(CursorIcon::Grabbing);
+                    g.window.request_redraw();
+                    return;
+                }
                 g.shell.mouse(beacon_vt::MouseAction::Motion, None, mod_bits(self.modifiers));
                 if was != g.shell.over_link() {
                     g.window.set_cursor(if was { CursorIcon::Default } else { CursorIcon::Pointer });
@@ -1150,14 +1173,21 @@ impl App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let pos = (position.x as f32, position.y as f32);
-                g.shell.pointer = Some(pos);
+                let redraw = g.shell.move_pointer(pos);
                 let border = border_width(&g.window);
                 let dir = if g.window.is_maximized() { None } else { resize_direction(pos, g.size, border) };
                 let over_divider = g.shell.divider_hover().map(|d| if d == Dir::Right { CursorIcon::EwResize } else { CursorIcon::NsResize });
+                if g.shell.tab_drag.is_some() {
+                    g.window.set_cursor(CursorIcon::Grabbing);
+                    g.window.request_redraw();
+                    return;
+                }
                 g.shell.mouse(beacon_vt::MouseAction::Motion, None, mod_bits(self.modifiers));
                 let over_link = g.shell.over_link().then_some(CursorIcon::Pointer);
                 g.window.set_cursor(dir.map(resize_cursor).or(over_divider).or(over_link).unwrap_or(CursorIcon::Default));
-                g.window.request_redraw();
+                if redraw || over_link.is_some() {
+                    g.window.request_redraw();
+                }
             }
             WindowEvent::CursorLeft { .. } => {
                 g.shell.pointer = None;
@@ -1173,11 +1203,18 @@ impl App {
                     return;
                 }
                 if let Some(action) = g.shell.action_at(pos.0, pos.1) {
+                    if let Action::SelectTab(i) = action {
+                        g.shell.begin_tab_drag(i, pos);
+                    }
                     self.perform(el, action);
                 } else {
                     g.shell.mouse(beacon_vt::MouseAction::Press, Some(beacon_vt::MouseButton::Left), mod_bits(self.modifiers));
                     g.window.request_redraw();
                 }
+            }
+            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } if g.shell.finish_tab_drag() => {
+                g.window.set_cursor(CursorIcon::Default);
+                g.window.request_redraw();
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let button = match button {
@@ -1221,6 +1258,7 @@ impl App {
                 // The cursor is an outline while the window is in the background.
                 g.shell.window_focused = focused;
                 if !focused {
+                    g.shell.tab_drag = None;
                     g.shell.close_tab_menu();
                 }
                 g.window.request_redraw();
@@ -1258,7 +1296,13 @@ impl App {
                     }
                     let key = edit_key(&event.logical_key);
                     let mut action = None;
-                    if let Some(key) = key {
+                    if bound == Some(Action::Paste) || (event.physical_key == PhysicalKey::Code(KeyCode::KeyV) && self.modifiers == ModifiersState::CONTROL) {
+                        if let Some(text) = clipboard_text() {
+                            g.shell.paste(&text);
+                        }
+                    } else if matches!(event.logical_key, Key::Named(NamedKey::PageUp | NamedKey::PageDown)) {
+                        g.shell.palette_page(event.logical_key == Key::Named(NamedKey::PageDown));
+                    } else if let Some(key) = key {
                         action = g.shell.palette_key(key);
                     } else if event.logical_key == Key::Named(NamedKey::F2) {
                         action = g.shell.palette_rename();
@@ -1403,10 +1447,12 @@ impl App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let pos = (position.x as f32, position.y as f32);
-                g.shell.settings_at = Some(pos);
                 let border = border_width(&w.window);
                 let dir = if w.window.is_maximized() { None } else { resize_direction(pos, w.size, border) };
                 w.window.set_cursor(dir.map(resize_cursor).unwrap_or(CursorIcon::Default));
+                if !g.shell.move_settings_pointer(pos) {
+                    return;
+                }
                 edits = g.shell.settings_drag();
             }
             WindowEvent::CursorLeft { .. } => g.shell.settings_at = None,
@@ -1587,6 +1633,14 @@ fn apply_flags(config: &mut Config, args: &[String]) {
     if let Some(cmd) = get("--cmd") {
         over("shell", "--cmd");
         config.shell = cmd;
+    }
+    if args.iter().any(|a| a == "--vertical-tabs") {
+        over("window.vertical-tabs", "--vertical-tabs");
+        config.window.vertical_tabs = true;
+    }
+    if args.iter().any(|a| a == "--no-status-bar") {
+        over("window.status-bar", "--no-status-bar");
+        config.window.status_bar = false;
     }
     if let Some(v) = get("--opacity").and_then(|s| s.parse().ok()) {
         over("window.opacity", "--opacity");

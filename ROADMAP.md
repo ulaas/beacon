@@ -5,11 +5,15 @@ winit and wgpu. Windows comes first; Linux runs, and macOS follows. It is open
 source under the MIT licence; every dependency is permissively licensed and
 every theme and shader is written for Beacon.
 
-Version 0.4.0, December 2026.
+Version 1.0.0, December 2026.
 
 ## Done
 
 ### Terminal
+- Horizontal or vertical tabs with drag-and-drop reordering, a searchable
+  tab list and direct pane selection from the workspace sidebar.
+- A status bar with the current folder, terminal dimensions, split controls,
+  font size and a shortcut back to live output.
 - libghostty-vt 1.0 for the terminal itself; ConPTY for the shells on
   Windows, a pseudo-terminal from `openpty` on Linux.
 - Tabs and split panes, resized by dragging, with inactive panes dimmed.
@@ -69,6 +73,8 @@ Version 0.4.0, December 2026.
   screen and is not remade.
 
 ### Settings
+- Simple and Advanced views share one configuration. Search covers both
+  views and accepts shortcuts and TOML keys.
 - Settings in a window of its own, which keeps its size whatever the
   terminal window's, and writes the config file as you go: Appearance,
   Colours, Text, Terminal, Sessions, Agents, Profiles, Shortcuts, with

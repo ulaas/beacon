@@ -72,6 +72,7 @@ pub struct El {
     id: Option<Id>,
     slot: Option<Id>,
     truncate: bool,
+    keep_end: bool,
     /// How far the children are moved up, when this element shows only
     /// what fits inside it.
     scroll: Option<f32>,
@@ -249,6 +250,12 @@ impl El {
         self.shrink()
     }
 
+    /// Keep the text adjacent to a caret visible as the input grows.
+    pub fn truncate_start(mut self) -> Self {
+        self.keep_end = true;
+        self.truncate()
+    }
+
     pub fn bold(mut self) -> Self {
         if let Some(t) = &mut self.text {
             t.bold = true;
@@ -298,13 +305,17 @@ impl Frame {
     }
 }
 
-fn build(tree: &mut TaffyTree<()>, el: &El, glyphs: &mut Glyphs) -> NodeId {
+fn build(tree: &mut TaffyTree<()>, el: &El, glyphs: &mut Glyphs, room: Option<(f32, f32)>) -> NodeId {
     let mut style = el.style.clone();
+    // Size the root in the layout tree, without cloning the element tree.
+    if let Some((w, h)) = room {
+        style.size = Size { width: length(w), height: length(h) };
+    }
     if let Some(t) = &el.text {
         let (w, h) = glyphs.measure(&t.content, t.font, t.px, t.bold);
         style.size = Size { width: length(w), height: length(h) };
     }
-    let children: Vec<NodeId> = el.children.iter().map(|c| build(tree, c, glyphs)).collect();
+    let children: Vec<NodeId> = el.children.iter().map(|c| build(tree, c, glyphs, None)).collect();
     tree.new_with_children(style, &children).expect("taffy node")
 }
 
@@ -321,11 +332,16 @@ struct PaintCtx<'c, 'e> {
     popups: Vec<(&'e El, Rect)>,
 }
 
-/// The longest prefix of the text that fits `max_w` with an ellipsis.
-fn fit(glyphs: &mut Glyphs, t: &Text, max_w: f32) -> String {
+/// The longest prefix or suffix of the text that fits `max_w` with an ellipsis.
+fn fit(glyphs: &mut Glyphs, t: &Text, max_w: f32, keep_end: bool) -> String {
     // Cut only between grapheme clusters, never inside one.
     let ends: Vec<usize> = t.content.grapheme_indices(true).map(|(i, g)| i + g.len()).collect();
-    let candidate = |n: usize| format!("{}\u{2026}", t.content[..if n == 0 { 0 } else { ends[n - 1] }].trim_end());
+    let boundary = |n: usize| if n == 0 { 0 } else { ends[n - 1] };
+    let candidate = |n: usize| if keep_end {
+        format!("\u{2026}{}", &t.content[boundary(ends.len() - n)..])
+    } else {
+        format!("{}\u{2026}", t.content[..boundary(n)].trim_end())
+    };
     let (mut lo, mut hi) = (0, ends.len());
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
@@ -356,7 +372,7 @@ fn paint<'e>(ctx: &mut PaintCtx<'_, 'e>, el: &'e El, node: NodeId, ox: f32, oy: 
         let fitted;
         let mut shown = t.content.as_str();
         if el.truncate && ctx.glyphs.measure(shown, t.font, t.px, t.bold).0 > r.w + 0.5 {
-            fitted = fit(ctx.glyphs, t, r.w);
+            fitted = fit(ctx.glyphs, t, r.w, el.keep_end);
             shown = &fitted;
         }
         ctx.glyphs.push_run(shown, t.font, t.px, t.bold, r.x, r.y, fg.unwrap_or(t.color), ctx.out);
@@ -426,15 +442,13 @@ type Looks = (Option<(f32, f32)>, Option<(Id, Color)>);
 /// Lay out `root` in a `size` window and append its draw instances to
 /// `out`. `pointer` is the pointer position, used for hover styling.
 pub fn render(root: &El, size: (f32, f32), pointer: Option<(f32, f32)>, glyphs: &mut Glyphs, out: &mut Vec<Instance>) -> Frame {
-    let mut top = root.clone();
-    top.style.size = Size { width: length(size.0), height: length(size.1) };
-    let ring = top.ring;
+    let ring = root.ring;
     let mut frame = Frame::default();
     // Paint a tree whose root is `el`, with its corner at `at`, and
     // return the pop-ups found in it.
     fn stage<'e>(el: &'e El, room: Option<(f32, f32)>, place: impl FnOnce(f32, f32) -> (f32, f32, bool), cx: Looks, glyphs: &mut Glyphs, out: &mut Vec<Instance>, frame: &mut Frame) -> Vec<(&'e El, Rect)> {
         let mut tree: TaffyTree<()> = TaffyTree::new();
-        let node = build(&mut tree, el, glyphs);
+        let node = build(&mut tree, el, glyphs, room);
         let available = match room {
             Some((w, h)) => Size { width: AvailableSpace::Definite(w), height: AvailableSpace::Definite(h) },
             None => Size::MAX_CONTENT,
@@ -453,7 +467,7 @@ pub fn render(root: &El, size: (f32, f32), pointer: Option<(f32, f32)>, glyphs: 
         paint(&mut ctx, el, node, x, y, None);
         ctx.popups
     }
-    let mut waiting: std::collections::VecDeque<(&El, Rect)> = stage(&top, Some(size), |_, _| (0.0, 0.0, false), (pointer, ring), glyphs, out, &mut frame).into();
+    let mut waiting: std::collections::VecDeque<(&El, Rect)> = stage(root, Some(size), |_, _| (0.0, 0.0, false), (pointer, ring), glyphs, out, &mut frame).into();
     while let Some((popup, anchor)) = waiting.pop_front() {
         // Under what it belongs to with their right edges in line, or
         // over it when there is no room below; always inside the window.

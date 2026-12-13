@@ -4,8 +4,10 @@
 #   macOS    ~/Library/Application Support/Beacon/config.toml
 #   Linux    $XDG_CONFIG_HOME/beacon/config.toml  (or ~/.config/beacon/config.toml)
 # Run `beacon --config-path` to print it, or pass `--config <file>`.
-# The settings dialog (Ctrl+, or the gear in the title bar) edits this file
-# for you and keeps your comments.
+# Press Ctrl+, to open Settings. Both modes edit this file and keep comments.
+# Simple covers everyday changes to appearance, text, terminal and shortcuts.
+# Advanced includes colours, layouts, agents, profiles and imports.
+# Ctrl+F searches both modes. Try a key such as window.tab-opacity.
 
 # Command line started in each new tab.
 shell = "cmd.exe"
@@ -18,6 +20,10 @@ line-height = 1.3
 # ui-family = "Segoe UI"       # tabs and menus
 
 [window]
+# List tabs and the active tab's split panes in a sidebar at startup.
+vertical-tabs = false
+# Show the current directory, terminal dimensions and pane controls.
+status-bar = true
 # Opacity of the title bar and the terminal's default background, 0.0 to 1.0.
 # Text and cells with their own background colour stay solid.
 opacity = 0.9
@@ -120,8 +126,8 @@ persist = false
 
 # A session can start with tabs of its own. A new session of this name,
 # from the list of sessions or `beacon --session api`, opens these tabs;
-# once it runs it is a session like any other. Settings, Sessions makes
-# and changes these too.
+# once it runs it is a session like any other. Create and edit layouts
+# under Settings > Advanced > Sessions.
 # [[layout]]
 # name = "api"
 # tabs = [
@@ -181,6 +187,9 @@ check = true
 #   next-session      ctrl+shift+]      previous-session  ctrl+shift+[
 #   last-session      ctrl+shift+l      detach            (none)
 #   move-tab          (none)            rename-tab        (none)
+#   tab-list          (none)            # searchable list of open tabs
+#   vertical-tabs     (none)            scroll-bottom     (none)
+#   copy-directory    (none)
 #                                       next-prompt       ctrl+shift+pagedown
 #   zoom-pane         ctrl+shift+z      increase-font-size  ctrl+equal
 #   reset-font-size   ctrl+0            decrease-font-size  ctrl+minus
@@ -194,7 +203,7 @@ check = true
 # "ctrl+alt+left" = "focus-left"
 
 # Profiles are whole copies of this file, kept in a "profiles" folder beside
-# it. Settings, Profiles saves the settings under a name and loads them
-# back; loading keeps what the settings were as "Last settings".
+# it. Save and load them under Settings > Advanced > Profiles.
+# Loading a profile keeps the previous settings as "Last settings".
 # `beacon --profile Work` opens a window with a profile's settings, and
 # changes made in that window go to that profile.

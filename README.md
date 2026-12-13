@@ -12,7 +12,7 @@ shader effects.
 
 Beacon is developed fully with AI, with a hint of human taste.
 
-Beacon is in development (version 0.4). Windows is where it is used and
+Beacon is at version 1.0.0. Windows is where it is used and
 tested most. Linux builds and runs, with parts still to come. macOS
 builds, but has hardly been tried.
 
@@ -95,10 +95,45 @@ cargo test --workspace           # the tests
 
 The first build runs Zig on libghostty-vt, which takes a minute or two.
 
+## Workspace
+
+Drag a tab onto another tab to reorder them. Click the panel icon at the
+top left to move tabs into a sidebar. The active tab expands to show its
+split panes. Click a pane to focus it, even when another pane is zoomed.
+Small windows automatically fall back to a horizontal tab strip.
+
+The status bar shows the focused terminal's size in columns and rows.
+Click a reported folder path to copy it, or **Latest** to return from
+scrollback. Use **Split Right**, **Split Down** and **Zoom** to arrange
+panes. Click the font size between the minus and plus buttons to reset it.
+
+Choose startup defaults in **Settings → Appearance → Workspace**. For one
+launch, use `beacon --vertical-tabs` or `beacon --no-status-bar`.
+
+## Commands and tabs
+
+Press **Ctrl+Shift+P** to find a command by name or shortcut. For example,
+try `split` or `Ctrl+Shift+T`. Use the arrow keys, Page Up, Page Down or
+the mouse wheel to move through results. Enter runs the command. Esc closes
+the palette.
+
+Type **@** in the palette to search open tabs by name or number. When the
+title bar runs out of room, click the **+N** count to open the same list.
+To assign a shortcut, find **Tab list** in Settings under Shortcuts.
+
 ## Settings
 
-Ctrl+, or the gear in the title bar opens the settings window, and
-Ctrl+Shift+P the command palette. The settings are kept in one file:
+Press Ctrl+, or click the gear in the title bar to open Settings.
+**Simple** covers themes, effects, fonts, the shell, cursor, session
+persistence and shortcuts. **Advanced** adds the full set of controls,
+including colours, layouts, agents, profiles and imports. Beacon remembers
+your mode until you close the terminal window.
+
+Type or press Ctrl+F in either mode to search by name, shortcut or config key
+(for example, `window.tab-opacity`). Press Esc to clear the search.
+Changes save automatically to the same file in both modes.
+
+The settings file location depends on your system.
 
 | System | File |
 |---|---|
@@ -112,7 +147,7 @@ Ctrl+Shift+P the command palette. The settings are kept in one file:
 Raise the version in `Cargo.toml`, push, then tag the commit:
 
 ```sh
-git tag v0.5.0 && git push origin v0.5.0
+git tag v1.0.1 && git push origin v1.0.1
 ```
 
 `.github/workflows/release.yml` waits for CI to pass on that commit,
