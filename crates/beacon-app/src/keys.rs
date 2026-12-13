@@ -141,6 +141,7 @@ const ACTIONS: &[(&str, Action)] = &[
     ("vertical-tabs", Action::VerticalTabs),
     ("scroll-bottom", Action::ScrollBottom),
     ("copy-directory", Action::CopyDirectory),
+    ("focus-mode", Action::FocusMode),
 ];
 
 /// Bindings in effect when the config file says nothing.
@@ -170,6 +171,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("shift+pagedown", "scroll-page-down"),
     ("ctrl+shift+pageup", "previous-prompt"),
     ("ctrl+shift+pagedown", "next-prompt"),
+    ("f11", "focus-mode"),
     ("f12", "toggle-shader"),
     ("ctrl+comma", "settings"),
     ("ctrl+shift+a", "new-agent"),
@@ -386,6 +388,7 @@ mod tests {
         assert!(problems.is_empty());
         assert_eq!(keys.map.len(), DEFAULTS.len());
         assert_eq!(keys.get(KeyCode::KeyT, mods(true, true, false)), Some(Action::NewTab));
+        assert_eq!(keys.get(KeyCode::F11, ModifiersState::empty()), Some(Action::FocusMode));
         assert_eq!(keys.get(KeyCode::ArrowLeft, mods(false, false, true)), Some(Action::FocusPane(Move::Left)));
         assert_eq!(keys.get(KeyCode::KeyT, mods(true, false, false)), None);
         assert_eq!(keys.hints()[&Action::Paste], "Ctrl+V");

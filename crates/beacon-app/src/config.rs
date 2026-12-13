@@ -177,6 +177,8 @@ impl Default for UpdatesConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct WindowConfig {
+    /// Start new windows with only the terminal panes visible.
+    pub focus_mode: bool,
     pub status_bar: bool,
     pub vertical_tabs: bool,
     /// Opacity of the window and terminal background, 0.0 to 1.0.
@@ -250,7 +252,7 @@ impl Default for FontConfig {
 
 impl Default for WindowConfig {
     fn default() -> Self {
-        WindowConfig { status_bar: true, vertical_tabs: false, opacity: 0.9, tab_opacity: 1.0, backdrop: Backdrop::None, shader: false, shader_file: None, shader_file_2: None, shader_file_3: None, padding: 10.0, dim_inactive: 0.35 }
+        WindowConfig { focus_mode: false, status_bar: true, vertical_tabs: false, opacity: 0.9, tab_opacity: 1.0, backdrop: Backdrop::None, shader: false, shader_file: None, shader_file_2: None, shader_file_3: None, padding: 10.0, dim_inactive: 0.35 }
     }
 }
 

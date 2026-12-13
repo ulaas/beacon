@@ -25,7 +25,7 @@ fn ns_window(window: &winit::window::Window) -> Option<objc2::rc::Retained<NSWin
 }
 
 /// Put the buttons in the middle of a title bar `bar` points high.
-pub fn place_window_buttons(window: &winit::window::Window, bar: f64) {
+pub fn place_window_buttons(window: &winit::window::Window, bar: f64, focus_mode: bool) {
     let Some(w) = ns_window(window) else { return };
     // In full screen the system shows its own title bar over the content.
     if w.styleMask().contains(NSWindowStyleMask::FullScreen) {
@@ -36,6 +36,10 @@ pub fn place_window_buttons(window: &winit::window::Window, bar: f64) {
     // title bar: make that as high as Beacon's, at the top of the window.
     // SAFETY: plain reads of the view tree, on the main thread.
     let Some(container) = (unsafe { close.superview().and_then(|bar_view| bar_view.superview()) }) else { return };
+    container.setHidden(focus_mode);
+    if focus_mode {
+        return;
+    }
     let mut frame = container.frame();
     frame.size.height = bar;
     frame.origin.y = w.frame().size.height - bar;

@@ -486,6 +486,42 @@ mod tests {
     }
 
     #[test]
+    fn focus_fills_the_window_and_restores_the_existing_layout() {
+        let mut shell = window();
+        shell.toggle_vertical_tabs();
+        shell.split(Dir::Right);
+        let before = layout(&mut shell);
+        let pane = shell.tabs[0].focus;
+        shell.open_find();
+        shell.text("query");
+        shell.toggle_focus_mode();
+        assert!(!shell.finding());
+        assert_eq!(layout(&mut shell), ui::Rect { x: 0.0, y: 0.0, w: 1000.0, h: 620.0 });
+        assert_eq!(shell.frame.hits().count(), 0);
+        assert_eq!(shell.entries("exit focus")[0].action, Action::FocusMode);
+        assert_eq!(shell.tabs[0].tree.len(), 2);
+        assert_eq!(shell.tabs[0].focus, pane);
+        assert!(!shell.config.window.focus_mode);
+        shell.toggle_focus_mode();
+        assert_eq!(layout(&mut shell), before);
+        assert_eq!(shell.tabs[0].find().unwrap().input.text(), "query");
+    }
+
+    #[test]
+    fn launch_preference_does_not_override_the_running_window() {
+        let mut shell = window();
+        let mut config = shell.config.clone();
+        config.window.focus_mode = true;
+        shell.apply_config(&config, false);
+        assert!(!shell.focus_mode);
+        let mut launched = Shell::new(&config, 1.0, Arc::new(|| {}));
+        assert!(launched.focus_mode);
+        launched.toggle_focus_mode();
+        launched.apply_config(&config, false);
+        assert!(!launched.focus_mode);
+    }
+
+    #[test]
     fn vertical_tabs_and_status_controls_follow_the_active_pane() {
         let mut shell = window();
         let wide = layout(&mut shell);

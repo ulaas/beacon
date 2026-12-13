@@ -291,6 +291,7 @@ impl Slider {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Toggle {
+    FocusMode,
     StatusBar,
     VerticalTabs,
     Shader,
@@ -303,6 +304,7 @@ enum Toggle {
 impl Toggle {
     fn path(self) -> [&'static str; 2] {
         match self {
+            Toggle::FocusMode => ["window", "focus-mode"],
             Toggle::StatusBar => ["window", "status-bar"],
             Toggle::VerticalTabs => ["window", "vertical-tabs"],
             Toggle::Shader => ["window", "shader"],
@@ -315,6 +317,7 @@ impl Toggle {
 
     fn get(self, c: &Config) -> bool {
         match self {
+            Toggle::FocusMode => c.window.focus_mode,
             Toggle::StatusBar => c.window.status_bar,
             Toggle::VerticalTabs => c.window.vertical_tabs,
             Toggle::Shader => c.window.shader,
@@ -1687,6 +1690,13 @@ impl Settings {
         self.themes(&mut rows, cx);
 
         rows.push(Self::heading("Workspace", cx));
+        let control = self.toggle(Toggle::FocusMode, cx);
+        let shortcut = cx.bindings.iter().find(|b| b.action == crate::shell::Action::FocusMode);
+        let hint = match shortcut {
+            Some(b) => format!("Show only terminal panes. Press {} to toggle Focus.", b.label),
+            None => "Show only terminal panes. Toggle Focus in the command palette.".into(),
+        };
+        rows.push(self.item("Launch in Focus mode", &hint, control, Some(Slot::Toggle(Toggle::FocusMode)), cx));
         let control = self.toggle(Toggle::VerticalTabs, cx);
         rows.push(self.item("Vertical tabs", "Start with tabs and split panes listed on the left", control, Some(Slot::Toggle(Toggle::VerticalTabs)), cx));
         let control = self.toggle(Toggle::StatusBar, cx);
@@ -2543,6 +2553,19 @@ mod tests {
         rig.load("[window]\nshader-file = \"builtin:glow\"\n");
         assert_eq!(first(&rig), "Old monitor");
         assert_eq!(Drop::Shader(1).options(&cx!(rig))[0].0, "None");
+    }
+
+    #[test]
+    fn launch_in_focus_mode_can_be_set_and_reset_in_either_view() {
+        let mut rig = Rig::new();
+        rig.click(Ctl::Advanced(false));
+        let toggle = Toggle::FocusMode;
+        let edits = rig.click(Ctl::Toggle(toggle));
+        assert_eq!(edits, vec![set(&["window", "focus-mode"], true)]);
+        rig.load(&apply("", &edits).unwrap());
+        assert!(rig.config.window.focus_mode);
+        rig.click(Ctl::Advanced(true));
+        assert_eq!(rig.click(Ctl::Reset(Slot::Toggle(toggle))), vec![unset(&["window", "focus-mode"])]);
     }
 
     #[test]

@@ -20,6 +20,8 @@ line-height = 1.3
 # ui-family = "Segoe UI"       # tabs and menus
 
 [window]
+# Open new windows with only the terminal panes visible. F11 toggles Focus.
+focus-mode = false
 # List tabs and the active tab's split panes in a sidebar at startup.
 vertical-tabs = false
 # Show the current directory, terminal dimensions and pane controls.
@@ -190,6 +192,7 @@ check = true
 #   tab-list          (none)            # searchable list of open tabs
 #   vertical-tabs     (none)            scroll-bottom     (none)
 #   copy-directory    (none)
+#   focus-mode        f11
 #                                       next-prompt       ctrl+shift+pagedown
 #   zoom-pane         ctrl+shift+z      increase-font-size  ctrl+equal
 #   reset-font-size   ctrl+0            decrease-font-size  ctrl+minus

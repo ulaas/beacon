@@ -154,6 +154,7 @@ pub enum Action {
     NewTab,
     SelectTab(usize),
     TabList,
+    FocusMode,
     VerticalTabs,
     PickPane(PaneId),
     ScrollBottom,
@@ -811,6 +812,8 @@ pub struct Shell {
     blink_timer: Arc<std::sync::atomic::AtomicBool>,
     /// Whether the list of agents is shown beside the panes.
     pub sidebar: bool,
+    /// A per-window choice. Reloading settings must not override the shortcut.
+    pub focus_mode: bool,
     vertical_tabs: bool,
     rail: workspace::Rail,
     /// The view of the agents' changes, while it is open.
@@ -944,6 +947,7 @@ impl Shell {
             blink_timer: Default::default(),
             status_timer: Default::default(),
             sidebar: false,
+            focus_mode: config.window.focus_mode,
             vertical_tabs: config.window.vertical_tabs,
             rail: Default::default(),
             review: None,
@@ -1947,6 +1951,30 @@ impl Shell {
         }
     }
 
+    pub fn toggle_focus_mode(&mut self) {
+        self.focus_mode = !self.focus_mode;
+        self.palette = None;
+        self.review = None;
+        self.close_tab_menu();
+        self.tab_drag = None;
+        self.bar_drag = None;
+        self.divider_drag = None;
+        if self.focus_mode {
+            // Keep search text but don't leave a hidden field taking input.
+            for tab in &mut self.tabs {
+                for (_, _, pane) in tab.tree.leaves_mut() {
+                    if let Some(find) = &mut pane.find {
+                        find.typing = false;
+                        find.input.preedit.clear();
+                    }
+                }
+            }
+            self.frame = Frame::default();
+            self.find_frame = Frame::default();
+            self.notice_frame = Frame::default();
+        }
+    }
+
     /// Change the font size by `step` points, or back to the configured
     /// size with `None`.
     pub fn zoom_font(&mut self, step: Option<f32>) {
@@ -2025,7 +2053,7 @@ impl Shell {
     /// scrollback to move through, with its place and position.
     fn bar_under_pointer(&self) -> Option<(PaneId, ui::Rect, beacon_vt::Scrollbar)> {
         let (px, py) = self.pointer?;
-        if self.modal() {
+        if self.focus_mode || self.modal() {
             return None;
         }
         let tab = self.tabs.get(self.active)?;
@@ -2461,7 +2489,7 @@ impl Shell {
     /// pointer above or below the pane, scroll and extend the selection.
     /// Returns true if another frame is wanted soon.
     pub fn tick(&mut self) -> bool {
-        let showing = !self.notices.is_empty();
+        let showing = !self.focus_mode && !self.notices.is_empty();
         self.notices.retain(|n| !n.expired());
         self.tick_selection() || showing
     }
@@ -3451,6 +3479,7 @@ impl Shell {
             ("Split pane down", Action::SplitDown),
             ("Close pane", Action::ClosePane),
             ("Zoom pane", Action::ZoomPane),
+            (if self.focus_mode { "Exit Focus mode" } else { "Enter Focus mode" }, Action::FocusMode),
             ("Increase font size", Action::FontBigger),
             ("Decrease font size", Action::FontSmaller),
             ("Reset font size", Action::FontReset),
@@ -3697,6 +3726,9 @@ impl Shell {
     }
 
     fn chrome_tree(&mut self) -> El {
+        if self.focus_mode {
+            return ui::col().child(ui::slot(ID_PANE));
+        }
         let rail = self.rail_tree();
         let (s, t) = (self.scale, &self.theme);
 
@@ -4049,7 +4081,7 @@ impl Shell {
                     pane.drawn = true;
                     let cells = |span: &beacon_vt::Span, top: f32, h: f32| ui::Rect { x: pad + span.start as f32 * m.w, y: pad + span.row as f32 * m.h + top, w: (span.end - span.start + 1) as f32 * m.w, h };
                     // What the search found: every match tinted, the chosen one more.
-                    if let Some(find) = &mut pane.find {
+                    if let Some(find) = pane.find.as_mut().filter(|f| !self.focus_mode || f.typing) {
                         let (all, chosen) = find.search.spans(&pane.session.term, cols, rows);
                         let (tint, strong) = (self.theme.waiting, self.theme.accent);
                         pane.instances.extend(all.iter().filter(|span| !chosen.contains(span)).map(|span| solid(cells(span, 0.0, m.h), [tint[0], tint[1], tint[2], 0.32])));
@@ -4075,7 +4107,7 @@ impl Shell {
                     }
                 }
                 // Scrollbar thumb, shown while there is scrollback to move through.
-                if let Some(sb) = pane.session.term.scrollbar()
+                if !self.focus_mode && let Some(sb) = pane.session.term.scrollbar()
                     && sb.total > sb.len
                 {
                     let (_, _, y, thumb) = bar_places(rect, &sb, s);
@@ -4092,7 +4124,7 @@ impl Shell {
                         clip: beacon_render::NO_CLIP,
                     });
                 }
-                if several && id == focus && !tab.zoomed && pad >= 2.0 {
+                if !self.focus_mode && several && id == focus && !tab.zoomed && pad >= 2.0 {
                     self.overlay.push(solid(ui::Rect { h: (2.0 * s).round().min(pad), ..rect }, self.theme.accent));
                 }
                 // Panes without keyboard focus are dimmed.
@@ -4112,10 +4144,10 @@ impl Shell {
             self.overlay.push(solid(rect, self.theme.accent));
         }
         self.find_frame = Frame::default();
-        if let Some(tree) = self.find_tree() {
+        if (!self.focus_mode || self.finding()) && let Some(tree) = self.find_tree() {
             self.find_frame = ui::render(&tree, window, self.pointer, &mut self.painter.glyphs, &mut self.overlay);
         }
-        if let Some(tree) = self.link_tree() {
+        if !self.focus_mode && let Some(tree) = self.link_tree() {
             ui::render(&tree, window, None, &mut self.painter.glyphs, &mut self.overlay);
         }
         self.overlay_frame = Frame::default();
@@ -4140,7 +4172,7 @@ impl Shell {
             self.menu_frame = ui::render(&tree, window, self.pointer, &mut self.painter.glyphs, &mut self.overlay);
         }
         self.notice_frame = Frame::default();
-        if !self.notices.is_empty() {
+        if !self.focus_mode && !self.notices.is_empty() {
             let tree = self.notices_tree();
             self.notice_frame = ui::render(&tree, window, self.pointer, &mut self.painter.glyphs, &mut self.overlay);
         }

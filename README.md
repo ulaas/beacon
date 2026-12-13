@@ -12,7 +12,7 @@ shader effects.
 
 Beacon is developed fully with AI, with a hint of human taste.
 
-Beacon is at version 1.0.0. Windows is where it is used and
+Beacon is at version 1.0.1. Windows is where it is used and
 tested most. Linux builds and runs, with parts still to come. macOS
 builds, but has hardly been tried.
 
@@ -97,6 +97,14 @@ The first build runs Zig on libghostty-vt, which takes a minute or two.
 
 ## Workspace
 
+Press **F11** to toggle Focus mode. The terminal panes fill the window.
+Press F11 again to restore the title bar, tabs, sidebar and status bar.
+You can still open Find, Settings and the command palette by keyboard.
+
+To start new windows in Focus mode, enable **Settings → Appearance →
+Workspace → Launch in Focus mode**, or set `focus-mode = true` under
+`[window]`. Change F11 in **Settings → Shortcuts → Focus mode**.
+
 Drag a tab onto another tab to reorder them. Click the panel icon at the
 top left to move tabs into a sidebar. The active tab expands to show its
 split panes. Click a pane to focus it, even when another pane is zoomed.
@@ -147,7 +155,7 @@ The settings file location depends on your system.
 Raise the version in `Cargo.toml`, push, then tag the commit:
 
 ```sh
-git tag v1.0.1 && git push origin v1.0.1
+git tag v1.0.2 && git push origin v1.0.2
 ```
 
 `.github/workflows/release.yml` waits for CI to pass on that commit,

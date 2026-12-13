@@ -743,6 +743,11 @@ impl App {
         match action {
             Action::TogglePalette => g.shell.toggle_palette(),
             Action::TabList => g.shell.tab_list(),
+            Action::FocusMode => {
+                g.shell.toggle_focus_mode();
+                #[cfg(target_os = "macos")]
+                macos::place_window_buttons(&g.window, shell::TITLE_BAR_HEIGHT as f64, g.shell.focus_mode);
+            }
             Action::VerticalTabs => g.shell.toggle_vertical_tabs(),
             Action::PickPane(id) => g.shell.pick_pane(id),
             Action::ScrollBottom => {
@@ -990,7 +995,7 @@ impl ApplicationHandler<()> for App {
         window.set_ime_allowed(true);
         let caption = caption::install(&window);
         #[cfg(target_os = "macos")]
-        macos::place_window_buttons(&window, shell::TITLE_BAR_HEIGHT as f64);
+        macos::place_window_buttons(&window, shell::TITLE_BAR_HEIGHT as f64, look.focus_mode);
         let instance = wgpu::Instance::new(desc);
         let surface = instance.create_surface(window.clone()).unwrap();
         let (adapter, device, queue) = pollster::block_on(device(&instance, Some(&surface)));
@@ -1165,7 +1170,7 @@ impl App {
                 }
                 g.shell.maximized = g.window.is_maximized();
                 #[cfg(target_os = "macos")]
-                macos::place_window_buttons(&g.window, shell::TITLE_BAR_HEIGHT as f64);
+                macos::place_window_buttons(&g.window, shell::TITLE_BAR_HEIGHT as f64, g.shell.focus_mode);
                 // Draw at the new size now, not at the next turn of the
                 // loop: until a frame is shown the resized surface is
                 // empty, and a see-through window shows that as a flicker.
@@ -1284,6 +1289,12 @@ impl App {
                     if event.logical_key == Key::Named(NamedKey::Escape) {
                         return;
                     }
+                }
+                if bound == Some(Action::FocusMode) {
+                    if !event.repeat {
+                        self.perform(el, Action::FocusMode);
+                    }
+                    return;
                 }
                 if bound == Some(Action::TogglePalette) {
                     self.perform(el, Action::TogglePalette);
