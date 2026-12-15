@@ -328,7 +328,9 @@ fn hex(hash: &[u8]) -> String {
     hash.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The SHA-256 of everything left to read of `from`.
+/// The SHA-256 of everything left to read of `from`: the installer
+/// checked again by the helper, which only Windows has.
+#[cfg(any(windows, test))]
 fn sha256_of(from: &mut impl std::io::Read) -> std::io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0; 1 << 16];
