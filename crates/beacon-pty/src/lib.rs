@@ -67,6 +67,16 @@ impl Pty {
         self.inner.kill()
     }
 
+    /// Where the reader does not see the child exit (Windows: the
+    /// pseudo-console keeps the stream open), something that does: run
+    /// it on a thread, and it returns once the child has exited, however
+    /// long that takes and whether or not this `Pty` is still there.
+    /// None where the reader's end of stream says as much (Unix), or
+    /// when the system gives nothing to watch with.
+    pub fn exit_watch(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        self.inner.exit_watch()
+    }
+
     /// Close the pseudo-terminal. The reader then sees end of stream once
     /// remaining output is drained. Called automatically on drop.
     pub fn close(&mut self) {

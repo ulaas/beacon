@@ -105,7 +105,8 @@ To start new windows in Focus mode, enable **Settings → Appearance →
 Workspace → Launch in Focus mode**, or set `focus-mode = true` under
 `[window]`. Change F11 in **Settings → Shortcuts → Focus mode**.
 
-Drag a tab onto another tab to reorder them. Click the panel icon at the
+Drag a tab onto another tab to reorder them, and middle-click a tab to
+close it. Click the panel icon at the
 top left to move tabs into a sidebar. The active tab expands to show its
 split panes. Click a pane to focus it, even when another pane is zoomed.
 Small windows automatically fall back to a horizontal tab strip.

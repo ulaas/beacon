@@ -494,12 +494,13 @@ pub struct CellStyle {
     pub strikethrough: bool,
     pub overline: bool,
     pub underline: Underline,
-    /// Explicit underline colour, when given as RGB.
+    /// Explicit underline colour, given as RGB or as a place in the palette.
     pub underline_color: Option<Rgb>,
 }
 
 impl CellStyle {
-    fn from_raw(s: &sys::GhosttyStyle) -> Self {
+    /// `palette` is asked for the colour of a place in it.
+    fn from_raw(s: &sys::GhosttyStyle, palette: impl FnOnce(u8) -> Option<Rgb>) -> Self {
         let f = s.flags;
         let has = |bit: u16| f & (1 << bit) != 0;
         let underline = match ((f >> 8) & 0x7) as sys::GhosttySgrUnderline {
@@ -510,8 +511,12 @@ impl CellStyle {
             sys::GHOSTTY_SGR_UNDERLINE_DASHED => Underline::Dashed,
             _ => Underline::None,
         };
-        let underline_color = (s.underline_color.tag as u32 == sys::GHOSTTY_STYLE_COLOR_RGB as u32)
-            .then(|| unsafe { s.underline_color.value.rgb }.into());
+        // SAFETY: the tag says which field of the union was written.
+        let underline_color = match s.underline_color.tag as sys::GhosttyStyleColorTag {
+            sys::GHOSTTY_STYLE_COLOR_RGB => Some(unsafe { s.underline_color.value.rgb }.into()),
+            sys::GHOSTTY_STYLE_COLOR_PALETTE => palette(unsafe { s.underline_color.value.palette }),
+            _ => None,
+        };
         CellStyle {
             bold: has(0),
             italic: has(1),
@@ -547,13 +552,15 @@ pub struct RenderState {
     rows: sys::GhosttyRenderStateRowIterator,
     cells: sys::GhosttyRenderStateRowCells,
     scratch: Vec<u8>,
+    /// The frame's palette, read when a cell first needs it.
+    palette: Option<Box<[sys::GhosttyColorRgb; 256]>>,
 }
 
 impl RenderState {
     pub fn new() -> Result<Self> {
         let mut raw: sys::GhosttyRenderState = ptr::null_mut();
         check(unsafe { sys::ghostty_render_state_new(ptr::null(), &mut raw) })?;
-        let mut s = RenderState { raw, rows: ptr::null_mut(), cells: ptr::null_mut(), scratch: vec![0; 64] };
+        let mut s = RenderState { raw, rows: ptr::null_mut(), cells: ptr::null_mut(), scratch: vec![0; 64], palette: None };
         check(unsafe { sys::ghostty_render_state_row_iterator_new(ptr::null(), &mut s.rows) })?;
         check(unsafe { sys::ghostty_render_state_row_cells_new(ptr::null(), &mut s.cells) })?;
         Ok(s)
@@ -561,6 +568,7 @@ impl RenderState {
 
     /// Capture the terminal's current frame.
     pub fn update(&mut self, term: &Terminal) -> Result<()> {
+        self.palette = None;
         check(unsafe { sys::ghostty_render_state_update(self.raw, term.raw) })
     }
 
@@ -655,7 +663,7 @@ impl RenderState {
         Ok(())
     }
 
-    fn cell_style(&self) -> Result<CellStyle> {
+    fn cell_style(&mut self) -> Result<CellStyle> {
         let mut styled = false;
         check(unsafe {
             sys::ghostty_render_state_row_cells_get(
@@ -675,7 +683,16 @@ impl RenderState {
                 &mut raw as *mut _ as *mut c_void,
             )
         })?;
-        Ok(CellStyle::from_raw(&raw))
+        let (state, kept) = (self.raw, &mut self.palette);
+        Ok(CellStyle::from_raw(&raw, |index| {
+            if kept.is_none() {
+                let mut colors = Box::new([sys::GhosttyColorRgb::default(); 256]);
+                // SAFETY: the palette is written as 256 colours, which is the room there is.
+                let read = unsafe { sys::ghostty_render_state_get(state, sys::GHOSTTY_RENDER_STATE_DATA_COLOR_PALETTE, colors.as_mut_ptr() as *mut c_void) };
+                *kept = (read == sys::GHOSTTY_SUCCESS).then_some(colors);
+            }
+            kept.as_ref().map(|colors| colors[index as usize].into())
+        }))
     }
 
     fn cell_text(&mut self) -> Result<usize> {
@@ -919,6 +936,14 @@ impl KeyEncoder {
     /// Append the encoding of `input` to `out`. Appends nothing if the key
     /// produces no bytes in the terminal's current modes.
     pub fn encode(&mut self, term: &Terminal, input: &KeyInput<'_>, out: &mut Vec<u8>) -> Result<()> {
+        let result = self.encode_event(term, input, out);
+        // The event keeps a pointer to the text, not a copy, and outlives
+        // it: whatever happened, it must not be left holding it.
+        unsafe { sys::ghostty_key_event_set_utf8(self.ev, sys::GhosttyString { ptr: ptr::null(), len: 0 }) };
+        result
+    }
+
+    fn encode_event(&mut self, term: &Terminal, input: &KeyInput<'_>, out: &mut Vec<u8>) -> Result<()> {
         let action = match input.action {
             KeyAction::Press => sys::GHOSTTY_KEY_ACTION_PRESS,
             KeyAction::Repeat => sys::GHOSTTY_KEY_ACTION_REPEAT,
@@ -993,6 +1018,23 @@ mod tests {
         assert_eq!(seen[1].3, Some(Rgb { r: 10, g: 20, b: 30 }));
         assert_eq!(seen[2].2, "ç");
         assert_eq!(seen[2].4, Some(Rgb { r: 1, g: 2, b: 3 }));
+    }
+
+    #[test]
+    fn an_underline_takes_its_colour_from_rgb_or_from_the_palette() {
+        let mut t = Terminal::new(20, 3).unwrap();
+        // The palette's 196 is pure red in the 6x6x6 cube.
+        t.write(b"\x1b[4;58:5:196ma\x1b[58:2::1:2:3mb\x1b[59mc\x1b[0md");
+        let mut rs = RenderState::new().unwrap();
+        rs.update(&t).unwrap();
+        let mut seen = Vec::new();
+        rs.for_each_cell(|c| {
+            if !c.text.is_empty() {
+                seen.push((c.style.underline, c.style.underline_color));
+            }
+        })
+        .unwrap();
+        assert_eq!(seen, [(Underline::Single, Some(Rgb { r: 255, g: 0, b: 0 })), (Underline::Single, Some(Rgb { r: 1, g: 2, b: 3 })), (Underline::Single, None), (Underline::None, None)]);
     }
 
     #[test]
@@ -1192,6 +1234,18 @@ mod tests {
         let input = KeyInput { key, action: KeyAction::Press, mods, consumed_mods: 0, text, unshifted };
         e.encode(term, &input, &mut out).unwrap();
         out
+    }
+
+    #[test]
+    fn the_key_event_lets_go_of_the_text_once_encoded() {
+        let t = Terminal::new(20, 3).unwrap();
+        let mut e = KeyEncoder::new().unwrap();
+        let mut out = Vec::new();
+        let text = String::from("a");
+        e.encode(&t, &KeyInput { action: KeyAction::Press, key: sys::GHOSTTY_KEY_A, mods: 0, consumed_mods: 0, text: Some(&text), unshifted: 'a' }, &mut out).unwrap();
+        drop(text);
+        assert_eq!(out, b"a");
+        assert_eq!(unsafe { sys::ghostty_key_event_get_utf8(e.ev) }.len, 0);
     }
 
     #[test]

@@ -306,7 +306,7 @@ impl Shell {
             ZOOM => ("Toggle pane zoom", Action::ZoomPane),
             ID_TAB..ID_TAB_CLOSE => {
                 let tab = self.tabs.get((id - ID_TAB) as usize)?;
-                return Some(format!("{}   ·   Drag to reorder, right-click for options", tab.title()));
+                return Some(format!("{}   ·   Drag to reorder, middle-click to close, right-click for options", tab.title()));
             }
             _ => return None,
         };
@@ -580,6 +580,36 @@ mod tests {
     }
 
     #[test]
+    fn no_two_tabs_share_a_number_and_a_held_divider_stays_with_its_tab() {
+        let mut shell = window();
+        shell.new_tab(None);
+        shell.new_tab(None);
+        // As a saved layout and a pane it does not mention can leave them.
+        (shell.tabs[0].number, shell.tabs[2].number) = (1, 1);
+        shell.unique_numbers();
+        let numbers: Vec<usize> = shell.tabs.iter().map(|t| t.number).collect();
+        assert_eq!((numbers[0], numbers[1]), (1, 2));
+        assert!(numbers[2] > 2 && shell.next_number > numbers[2]);
+        assert_eq!(shell.tab_numbered(numbers[2]), Some(2), "the menu of the third tab is the third tab's");
+        // A divider held in one tab moves none in the tab gone to.
+        shell.select(0);
+        shell.split(Dir::Right);
+        let area = layout(&mut shell);
+        shell.tabs[0].tree.layout(area, 1.0);
+        let divider = shell.tabs[0].tree.dividers()[0];
+        shell.pointer = Some((divider.rect.x + divider.rect.w / 2.0, divider.rect.y + divider.rect.h / 2.0));
+        shell.mouse(beacon_vt::MouseAction::Press, Some(beacon_vt::MouseButton::Left), 0);
+        assert!(shell.divider_drag.is_some());
+        shell.select(1);
+        shell.mouse(beacon_vt::MouseAction::Motion, None, 0);
+        assert!(shell.divider_drag.is_none());
+        // A release that comes twice leaves no button held.
+        shell.mouse(beacon_vt::MouseAction::Release, Some(beacon_vt::MouseButton::Left), 0);
+        shell.mouse(beacon_vt::MouseAction::Release, Some(beacon_vt::MouseButton::Left), 0);
+        assert_eq!(shell.buttons_down, 0);
+    }
+
+    #[test]
     fn dragging_tabs_keeps_the_shell_and_its_focus_in_both_orientations() {
         let mut shell = window();
         shell.new_tab(None);
@@ -593,6 +623,23 @@ mod tests {
             assert!(shell.finish_tab_drag());
             assert_eq!(shell.active, to);
             assert_eq!(shell.tabs[to].focus, original);
+            shell.toggle_vertical_tabs();
+        }
+        // A middle click finds the tab on its name and on its button, in
+        // both orientations, and nothing under a menu or off the tabs.
+        for _ in 0..2 {
+            let pane = layout(&mut shell);
+            shell.pointer = Some(center(&shell, ID_TAB + 1));
+            assert_eq!(shell.tab_at_pointer(), Some(1));
+            if let Some(r) = shell.frame.rect(ID_TAB_CLOSE + 1) {
+                shell.pointer = Some((r.x + r.w / 2.0, r.y + r.h / 2.0));
+                assert_eq!(shell.tab_at_pointer(), Some(1));
+            }
+            assert!(shell.tab_menu_at_pointer());
+            assert_eq!(shell.tab_at_pointer(), None);
+            shell.close_tab_menu();
+            shell.pointer = Some((pane.x + pane.w / 2.0, pane.y + pane.h / 2.0));
+            assert_eq!(shell.tab_at_pointer(), None);
             shell.toggle_vertical_tabs();
         }
         shell.pane_rect = layout(&mut shell);

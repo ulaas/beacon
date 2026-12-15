@@ -3,16 +3,49 @@
 //! can look at and type into them.
 
 use crate::os::Listener;
-use crate::protocol::{ATTACH_AUTO, ATTACH_NEW, ClientMsg, PaneId, PaneInfo, ServerMsg, SessionInfo, VERSION, read_frame, write_frame};
+use crate::protocol::{ATTACH_AUTO, ATTACH_NEW, ClientMsg, MAX_FRAME, PaneId, PaneInfo, ServerMsg, SessionInfo, VERSION, read_frame, write_frame};
 use beacon_pty::{Pty, SpawnOptions};
 use beacon_vt::{Status, Terminal, status::Tracker};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 /// How long a daemon nobody has connected to waits before giving up.
 const IDLE_START: Duration = Duration::from_secs(30);
+/// How many reads of the shells' output, of up to 64 KiB each, may wait
+/// to be taken in. With that many waiting the readers wait as well, and
+/// so do the programs that write.
+const EVENTS_MAX: usize = 64;
+/// How much typed input may wait for a pane's program to read it. More
+/// than this is dropped.
+const INPUT_MAX: usize = 64 << 20;
+/// How much of a pane's output may wait to be written to a client that
+/// watches it. A client further behind gets no more until it is down to
+/// [`LAG_LOW`], and then the pane as it is by then.
+const LAG_MAX: usize = 8 << 20;
+const LAG_LOW: usize = 64 << 10;
+/// How much of anything may wait to be written to a client before it is
+/// taken for gone.
+const OUTBOX_MAX: usize = 256 << 20;
+/// A pane's state is sent in pieces of this size, the text of a pane cut
+/// to this much of its end, and a layout, a moved tab or the tabs kept
+/// for a session refused beyond these: every message fits a frame.
+const REPLAY_PART: usize = 8 << 20;
+const TEXT_MAX: usize = 16 << 20;
+const LAYOUT_MAX: usize = 8 << 20;
+const TAB_MAX: usize = 1 << 20;
+const PENDING_MAX: usize = 32;
+/// The longest name or directory a pane is started with.
+const WORDS_MAX: usize = 4096;
+/// Empties a terminal that has shown a pane before, scrollback too, so
+/// that the pane's state can be written to it afresh.
+const RESET: &[u8] = b"\x1bc\x1b[3J";
+/// What is wrong with a session name that [`named`] refuses.
+const BAD_NAME: &str = "a session's name cannot be empty, start with + or have control characters in it";
 
 type ClientId = u64;
 type SessionId = u64;
@@ -27,15 +60,60 @@ struct Session {
     left: u64,
     /// When the last window left it, or when it began.
     since: std::time::Instant,
+    /// Tabs moved here while no window showed it, for the next that
+    /// does: the panes of each, and the tab as its window described it.
+    pending: Vec<(Vec<PaneId>, Vec<u8>)>,
+}
+
+/// The way to a pane's program: a thread of its own writes what is
+/// typed, so a program that does not read holds up nothing else.
+struct Input {
+    typed: std::sync::mpsc::Sender<Vec<u8>>,
+    /// Bytes sent that the thread has yet to write.
+    unread: Arc<AtomicUsize>,
+}
+
+impl Input {
+    fn new(mut writer: Box<dyn Write + Send>) -> Self {
+        let (typed, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let unread = Arc::new(AtomicUsize::new(0));
+        let left = unread.clone();
+        std::thread::spawn(move || {
+            for bytes in rx {
+                let written = writer.write_all(&bytes);
+                left.fetch_sub(bytes.len(), Relaxed);
+                if written.is_err() {
+                    break;
+                }
+            }
+        });
+        Input { typed, unread }
+    }
+
+    /// Whether the bytes were taken: not when too much is unread already.
+    fn write(&self, pane: PaneId, bytes: Vec<u8>) -> bool {
+        let n = bytes.len();
+        if self.unread.load(Relaxed) + n > INPUT_MAX {
+            eprintln!("beacon: session daemon: pane {pane} is not reading its input; {n} bytes typed into it were dropped");
+            return false;
+        }
+        self.unread.fetch_add(n, Relaxed);
+        if self.typed.send(bytes).is_err() {
+            self.unread.fetch_sub(n, Relaxed); // the program closed its input
+        }
+        true
+    }
 }
 
 struct Pane {
     pty: Pty,
-    input: Box<dyn Write + Send>,
+    input: Input,
     /// The authoritative terminal: present whether or not anyone watches.
     term: Terminal,
     size: (u16, u16),
     watchers: Vec<ClientId>,
+    /// Watchers too far behind to be sent output as it comes.
+    lagging: Vec<ClientId>,
     tracker: Tracker,
     /// The status clients were last told.
     status: Status,
@@ -51,6 +129,22 @@ impl Pane {
     fn running(&self) -> String {
         running(&self.label, &self.term.title().unwrap_or_default(), &self.term.pwd().and_then(|pwd| beacon_vt::directory_of(&pwd)).unwrap_or_else(|| self.cwd.clone()))
     }
+
+    /// The messages that rebuild the pane in a client's terminal of the
+    /// pane's size. `again` for a terminal that has shown it before,
+    /// which is emptied first.
+    fn replay(&self, pane: PaneId, again: bool) -> Vec<ServerMsg> {
+        let mut bytes = if again { RESET.to_vec() } else { Vec::new() };
+        bytes.extend(self.term.format_state().unwrap_or_default());
+        // The window title is not part of that state; send it along.
+        if let Some(title) = self.term.title() {
+            bytes.extend(format!("\x1b]2;{}\x07", title.replace(['\x07', '\x1b'], "")).into_bytes());
+        }
+        let mut parts: Vec<Vec<u8>> = bytes.chunks(REPLAY_PART).map(<[u8]>::to_vec).collect();
+        let last = parts.pop().unwrap_or_default();
+        let (cols, rows) = self.size;
+        parts.into_iter().map(|bytes| ServerMsg::ReplayPart { pane, bytes }).chain([ServerMsg::Replay { pane, cols, rows, bytes: last }]).collect()
+    }
 }
 
 enum Event {
@@ -60,9 +154,106 @@ enum Event {
     Client(ClientId, Option<ClientMsg>),
 }
 
+type Frame = (u8, Vec<u8>);
+
+/// How many bytes a client has waiting to be written to it.
+#[derive(Default)]
+struct Waiting {
+    all: AtomicUsize,
+    /// Those of them that are output of the panes it watches.
+    output: AtomicUsize,
+}
+
+/// The way to one client: what is put here, a task writes to it.
+struct Outbox {
+    frames: mpsc::UnboundedSender<(Frame, bool)>,
+    waiting: Arc<Waiting>,
+    /// Dropped with the rest, which ends the client's task even while
+    /// it is stuck writing.
+    _gone: oneshot::Sender<()>,
+}
+
+#[derive(Default)]
+struct Clients {
+    all: HashMap<ClientId, Outbox>,
+    /// Clients found to have too much waiting, to be dropped.
+    stalled: RefCell<Vec<ClientId>>,
+}
+
+impl Clients {
+    /// Queue a frame for a client; `live` for a pane's output as it comes.
+    /// False for a client that is gone, or is now taken for gone.
+    fn push(&self, client: ClientId, frame: Frame, live: bool) -> bool {
+        let Some(out) = self.all.get(&client) else { return false };
+        let n = frame.1.len();
+        if n > MAX_FRAME {
+            // The other side would refuse it, and end the connection.
+            eprintln!("beacon: session daemon: a message of type {} and {n} bytes is too long to send; it was dropped", frame.0);
+            return true;
+        }
+        if out.waiting.all.load(Relaxed) > OUTBOX_MAX {
+            self.stalled.borrow_mut().push(client);
+            return false;
+        }
+        out.waiting.all.fetch_add(n, Relaxed);
+        if live {
+            out.waiting.output.fetch_add(n, Relaxed);
+        }
+        out.frames.send((frame, live)).is_ok()
+    }
+
+    fn send(&self, client: ClientId, msg: &ServerMsg) {
+        self.push(client, msg.encode(), false);
+    }
+
+    fn everyone(&self, msg: &ServerMsg) {
+        let frame = msg.encode();
+        for client in self.all.keys() {
+            self.push(*client, frame.clone(), false);
+        }
+    }
+
+    /// Let go of the clients with too much waiting; their tasks end,
+    /// and the rest follows as for any client that goes.
+    fn drop_stalled(&mut self) {
+        for client in self.stalled.take() {
+            if self.all.remove(&client).is_some() {
+                eprintln!("beacon: session daemon: client {client} takes nothing of what it is sent; it was let go");
+            }
+        }
+    }
+}
+
+/// A session's name as a client gave it, without the space around it.
+/// None for one that cannot be kept: empty, with control characters in
+/// it, or starting with +, which is for asks such as `+new`.
+fn named(name: &str) -> Option<&str> {
+    let name = name.trim();
+    (!name.is_empty() && !name.starts_with('+') && !name.chars().any(char::is_control)).then_some(name)
+}
+
+/// The end of a pane's `text`, without the blank lines after it: its
+/// last `lines` lines (all of them for 0), and no more than `most`
+/// bytes of those, from the start of a line.
+fn text_tail(text: &str, lines: usize, most: usize) -> &str {
+    let text = text.trim_end();
+    let mut start = match lines {
+        0 => 0,
+        n => text.rmatch_indices('\n').nth(n - 1).map_or(0, |(at, _)| at + 1),
+    };
+    if text.len() - start > most {
+        start = text.len() - most;
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+        start += text[start..].find('\n').map_or(0, |at| at + 1);
+    }
+    &text[start..]
+}
+
 struct Daemon {
     panes: HashMap<PaneId, Pane>,
-    clients: HashMap<ClientId, mpsc::UnboundedSender<ServerMsg>>,
+    clients: Clients,
     sessions: Vec<Session>,
     /// The session each window shows. Clients that are not windows are not here.
     windows: HashMap<ClientId, SessionId>,
@@ -71,14 +262,12 @@ struct Daemon {
     next_pane: PaneId,
     /// Lines of history a pane keeps; the last window to say so decides.
     scrollback: usize,
-    events: mpsc::UnboundedSender<Event>,
+    events: mpsc::Sender<Event>,
 }
 
 impl Daemon {
     fn send(&self, client: ClientId, msg: ServerMsg) {
-        if let Some(tx) = self.clients.get(&client) {
-            let _ = tx.send(msg);
-        }
+        self.clients.send(client, &msg);
     }
 
     fn session_id(&self, name: &str) -> Option<SessionId> {
@@ -97,7 +286,7 @@ impl Daemon {
         };
         let id = self.next_session;
         self.next_session += 1;
-        self.sessions.push(Session { id, name, layout: Vec::new(), left: 0, since: std::time::Instant::now() });
+        self.sessions.push(Session { id, name, layout: Vec::new(), left: 0, since: std::time::Instant::now(), pending: Vec::new() });
         id
     }
 
@@ -110,9 +299,11 @@ impl Daemon {
                 let free = self.sessions.iter().filter(|s| !self.windows.values().any(|w| *w == s.id)).max_by_key(|s| s.left).map(|s| s.id);
                 free.unwrap_or_else(|| self.new_session(None))
             }
-            // Names starting with + are kept for asks like the two above.
-            name if name.starts_with('+') => self.new_session(None),
-            name => self.session_id(name).unwrap_or_else(|| self.new_session(Some(name))),
+            name => match named(name) {
+                Some(name) => self.session_id(name).unwrap_or_else(|| self.new_session(Some(name))),
+                // Names starting with + are kept for asks like the two above.
+                None => self.new_session(None),
+            },
         }
     }
 
@@ -162,7 +353,7 @@ impl Daemon {
             rows,
         })?;
         let mut reader = pty.take_reader().ok_or_else(|| io::Error::other("no pty reader"))?;
-        let input = pty.take_writer().ok_or_else(|| io::Error::other("no pty writer"))?;
+        let input = Input::new(pty.take_writer().ok_or_else(|| io::Error::other("no pty writer"))?);
         let mut term = Terminal::new(cols, rows).map_err(io::Error::other)?;
         term.set_scrollback(self.scrollback);
         let id = self.next_pane;
@@ -170,14 +361,16 @@ impl Daemon {
         let events = self.events.clone();
         std::thread::spawn(move || {
             let mut buf = vec![0u8; 64 * 1024];
+            // With the daemon behind, this waits, and then so does the
+            // program: output is not piled up faster than it is taken in.
             while let Ok(n) = reader.read(&mut buf) {
-                if n == 0 || events.send(Event::Output(id, buf[..n].to_vec())).is_err() {
+                if n == 0 || events.blocking_send(Event::Output(id, buf[..n].to_vec())).is_err() {
                     break;
                 }
             }
-            let _ = events.send(Event::Closed(id));
+            let _ = events.blocking_send(Event::Closed(id));
         });
-        self.panes.insert(id, Pane { pty, input, term, size: (cols, rows), watchers: Vec::new(), tracker: Tracker::new(), status: Status::Idle, label, cwd, session, wrote: Instant::now() });
+        self.panes.insert(id, Pane { pty, input, term, size: (cols, rows), watchers: Vec::new(), lagging: Vec::new(), tracker: Tracker::new(), status: Status::Idle, label, cwd, session, wrote: Instant::now() });
         Ok(id)
     }
 
@@ -188,15 +381,14 @@ impl Daemon {
             let status = p.tracker.status(now);
             if status != p.status {
                 p.status = status;
-                for tx in self.clients.values() {
-                    let _ = tx.send(ServerMsg::Status { pane: *id, status });
-                }
+                self.clients.everyone(&ServerMsg::Status { pane: *id, status });
                 // Nobody is looking at a session no window shows: the
                 // windows there are hear that it wants the user.
                 if status == Status::Waiting && !self.windows.values().any(|s| *s == p.session) {
                     let session = self.sessions.iter().find(|s| s.id == p.session).map(|s| s.name.clone()).unwrap_or_default();
-                    for tx in self.windows.keys().filter_map(|window| self.clients.get(window)) {
-                        let _ = tx.send(ServerMsg::Calling { session: session.clone(), what: p.running() });
+                    let calling = ServerMsg::Calling { session, what: p.running() };
+                    for window in self.windows.keys() {
+                        self.clients.send(*window, &calling);
                     }
                 }
             }
@@ -207,15 +399,40 @@ impl Daemon {
     /// all of them otherwise.
     fn list(&self, client: ClientId) -> Vec<PaneInfo> {
         let only = self.windows.get(&client);
-        let mut panes: Vec<PaneInfo> = self.panes.iter().filter(|(_, p)| only.is_none_or(|s| *s == p.session)).map(|(id, p)| PaneInfo { id: *id, cols: p.size.0, rows: p.size.1, title: p.term.title().unwrap_or_default(), status: p.status, label: p.label.clone(), cwd: p.cwd.clone(), session: self.session_name(p.session) }).collect();
+        let mut panes: Vec<PaneInfo> = self.panes.iter().filter(|(_, p)| only.is_none_or(|s| *s == p.session)).map(|(id, p)| self.info(*id, p)).collect();
         panes.sort_by_key(|p| p.id);
         panes
+    }
+
+    fn info(&self, id: PaneId, p: &Pane) -> PaneInfo {
+        PaneInfo { id, cols: p.size.0, rows: p.size.1, title: p.term.title().unwrap_or_default(), status: p.status, label: p.label.clone(), cwd: p.cwd.clone(), session: self.session_name(p.session) }
+    }
+
+    /// The windows showing `session`, but for `client`.
+    fn others_on(&self, session: SessionId, client: ClientId) -> Vec<ClientId> {
+        self.windows.iter().filter(|(window, s)| **window != client && **s == session).map(|(window, _)| *window).collect()
+    }
+
+    /// Give the watchers that fell behind and have caught up the panes
+    /// as they are now, and their output from here on.
+    fn catch_up(&mut self) {
+        for (id, p) in self.panes.iter_mut().filter(|(_, p)| !p.lagging.is_empty()) {
+            let clients = &self.clients;
+            let (ready, behind): (Vec<ClientId>, Vec<ClientId>) = p.lagging.iter().partition(|c| clients.all.get(c).is_none_or(|out| out.waiting.output.load(Relaxed) <= LAG_LOW));
+            p.lagging = behind;
+            for client in ready.into_iter().filter(|c| clients.all.contains_key(c)) {
+                p.watchers.push(client);
+                for msg in p.replay(*id, true) {
+                    clients.send(client, &msg);
+                }
+            }
+        }
     }
 
     fn handle(&mut self, client: ClientId, msg: ClientMsg) {
         match msg {
             ClientMsg::Hello { attach, .. } => {
-                let (mut name, mut layout) = (String::new(), Vec::new());
+                let (mut name, mut layout, mut pending_tabs) = (String::new(), Vec::new(), Vec::new());
                 if !attach.is_empty() {
                     // A session is shown by one window: asking for one
                     // that is on show brings its window forward instead.
@@ -227,21 +444,23 @@ impl Daemon {
                     }
                     let id = self.attach(&attach);
                     self.windows.insert(client, id);
-                    if let Some(s) = self.sessions.iter().find(|s| s.id == id) {
+                    let panes = &self.panes;
+                    if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
                         (name, layout) = (s.name.clone(), s.layout.clone());
+                        // The tabs moved here with nobody looking, given once: those with a shell still here.
+                        pending_tabs = std::mem::take(&mut s.pending).into_iter().filter(|(of, _)| of.iter().any(|pane| panes.get(pane).is_some_and(|p| p.session == id))).map(|(_, tab)| tab).collect();
                     }
                 }
-                self.send(client, ServerMsg::Hello { version: VERSION, session: name, layout, panes: self.list(client) });
+                self.send(client, ServerMsg::Hello { version: VERSION, session: name, layout, pending_tabs, panes: self.list(client) });
             }
             ClientMsg::List { req } => self.send(client, ServerMsg::Panes { req, panes: self.list(client) }),
             ClientMsg::Sessions { req } => self.send(client, ServerMsg::Sessions { req, sessions: self.session_list() }),
             ClientMsg::RenameSession { req, name, to } => {
-                let to = to.trim().to_string();
-                let answer = match self.session_id(&name) {
-                    None => ServerMsg::Error { req, message: format!("there is no session {name}") },
-                    Some(_) if to.is_empty() || to.starts_with('+') || to.chars().any(char::is_control) => ServerMsg::Error { req, message: "a session's name cannot be empty or start with +".into() },
-                    Some(id) if self.session_id(&to).is_some_and(|other| other != id) => ServerMsg::Error { req, message: format!("there is already a session {to}") },
-                    Some(id) => {
+                let answer = match (self.session_id(&name), named(&to).map(str::to_string)) {
+                    (None, _) => ServerMsg::Error { req, message: format!("there is no session {name}") },
+                    (Some(_), None) => ServerMsg::Error { req, message: BAD_NAME.into() },
+                    (Some(id), Some(to)) if self.session_id(&to).is_some_and(|other| other != id) => ServerMsg::Error { req, message: format!("there is already a session {to}") },
+                    (Some(id), Some(to)) => {
                         if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
                             s.name = to.clone();
                         }
@@ -267,49 +486,55 @@ impl Daemon {
                     pane.term.set_scrollback(lines as usize);
                 }
             }
-            ClientMsg::Read { req, pane } => {
+            ClientMsg::Read { req, pane, lines } => {
                 let answer = match self.panes.get(&pane) {
-                    Some(p) => ServerMsg::Text { req, text: p.term.plain_text().unwrap_or_default() },
+                    Some(p) => ServerMsg::Text { req, text: text_tail(&p.term.plain_text().unwrap_or_default(), lines as usize, TEXT_MAX).to_string() },
                     None => ServerMsg::Error { req, message: format!("there is no pane {pane}") },
                 };
                 self.send(client, answer);
             }
             ClientMsg::Spawn { req, cols, rows, command, cwd, label, session } => {
+                if label.len() > WORDS_MAX || cwd.len() > WORDS_MAX {
+                    return self.send(client, ServerMsg::Error { req, message: "the name or the directory is too long".into() });
+                }
                 let session = match (session.as_str(), self.windows.get(&client)) {
                     ("", Some(own)) => *own,
                     ("", None) => self.default_session(),
-                    (name, _) => self.session_id(name).unwrap_or_else(|| self.new_session(Some(name))),
+                    (name, _) => match named(name) {
+                        Some(name) => self.session_id(name).unwrap_or_else(|| self.new_session(Some(name))),
+                        None => return self.send(client, ServerMsg::Error { req, message: BAD_NAME.into() }),
+                    },
                 };
-                let answer = match self.spawn(cols, rows, &command, cwd, label.clone(), session) {
+                let answer = match self.spawn(cols, rows, &command, cwd.clone(), label.clone(), session) {
                     Ok(pane) => {
                         // The other windows on its session hear of it, and show it.
                         let size = self.panes[&pane].size;
-                        for (other, _) in self.windows.iter().filter(|(other, s)| **other != client && **s == session) {
-                            self.send(*other, ServerMsg::Added { pane, cols: size.0, rows: size.1, label: label.clone() });
+                        for other in self.others_on(session, client) {
+                            self.send(other, ServerMsg::Added { pane, cols: size.0, rows: size.1, label: label.clone(), cwd: cwd.clone() });
                         }
                         ServerMsg::Spawned { req, pane }
                     }
-                    Err(e) => ServerMsg::Error { req, message: e.to_string() },
+                    Err(e) => {
+                        self.prune(); // a session made for it has nothing in it
+                        ServerMsg::Error { req, message: e.to_string() }
+                    }
                 };
                 self.send(client, answer);
             }
             ClientMsg::Attach { pane } => {
                 let Some(p) = self.panes.get_mut(&pane) else { return self.send(client, ServerMsg::Exited { pane }) };
+                p.lagging.retain(|c| *c != client);
                 if !p.watchers.contains(&client) {
                     p.watchers.push(client);
                 }
-                let (cols, rows) = p.size;
-                let mut bytes = p.term.format_state().unwrap_or_default();
-                // The window title is not part of that state; send it along.
-                if let Some(title) = p.term.title() {
-                    bytes.extend(format!("\x1b]2;{}\x07", title.replace(['\x07', '\x1b'], "")).into_bytes());
+                for msg in p.replay(pane, false) {
+                    self.clients.send(client, &msg);
                 }
-                self.send(client, ServerMsg::Replay { pane, cols, rows, bytes });
             }
             ClientMsg::Input { pane, bytes } => {
                 if let Some(p) = self.panes.get_mut(&pane) {
-                    let _ = p.input.write_all(&bytes);
                     p.tracker.input(&bytes, Instant::now());
+                    p.input.write(pane, bytes);
                 }
             }
             ClientMsg::Resize { pane, cols, rows, cell_w, cell_h } => {
@@ -328,23 +553,60 @@ impl Daemon {
                 }
             }
             ClientMsg::Move { pane, session } => {
-                let name = session.trim();
-                if name.is_empty() || name.starts_with('+') || !self.panes.contains_key(&pane) {
-                    return;
-                }
+                let Some(name) = named(&session).filter(|_| self.panes.contains_key(&pane)) else { return };
                 let to = self.session_id(name).unwrap_or_else(|| self.new_session(Some(name)));
                 let Some(p) = self.panes.get_mut(&pane) else { return };
                 p.session = to;
                 p.watchers.retain(|c| *c != client);
-                let (size, label) = (p.size, p.label.clone());
+                p.lagging.retain(|c| *c != client);
+                let added = ServerMsg::Added { pane, cols: p.size.0, rows: p.size.1, label: p.label.clone(), cwd: p.cwd.clone() };
                 // A window showing where it went gets it as a tab.
-                for (window, _) in self.windows.iter().filter(|(window, s)| **window != client && **s == to) {
-                    self.send(*window, ServerMsg::Added { pane, cols: size.0, rows: size.1, label: label.clone() });
+                for window in self.others_on(to, client) {
+                    self.clients.send(window, &added);
                 }
+                self.prune(); // where it came from may have nothing left
+            }
+            ClientMsg::MoveTab { panes, session, tab } => {
+                let mut moved: Vec<PaneId> = Vec::new();
+                for pane in panes {
+                    if self.panes.contains_key(&pane) && !moved.contains(&pane) {
+                        moved.push(pane);
+                    }
+                }
+                let Some(name) = named(&session).filter(|_| !moved.is_empty()) else { return };
+                let to = self.session_id(name).unwrap_or_else(|| self.new_session(Some(name)));
+                if self.windows.get(&client) == Some(&to) {
+                    return; // it is there already
+                }
+                // All of them before anyone is told: nobody sees half a tab.
+                for pane in &moved {
+                    if let Some(p) = self.panes.get_mut(pane) {
+                        p.session = to;
+                        p.watchers.retain(|c| *c != client);
+                        p.lagging.retain(|c| *c != client);
+                    }
+                }
+                // A tab too long to pass on arrives as its panes alone.
+                let tab = if tab.len() > TAB_MAX { Vec::new() } else { tab };
+                let windows = self.others_on(to, client);
+                if windows.is_empty() {
+                    // Nobody is looking: the next window on it is given the tab.
+                    if let Some(s) = self.sessions.iter_mut().find(|s| s.id == to) {
+                        s.pending.push((moved, tab));
+                        let extra = s.pending.len().saturating_sub(PENDING_MAX);
+                        s.pending.drain(..extra);
+                    }
+                } else {
+                    let added = ServerMsg::AddedTab { panes: moved.iter().filter_map(|pane| self.panes.get(pane).map(|p| self.info(*pane, p))).collect(), tab };
+                    for window in windows {
+                        self.clients.send(window, &added);
+                    }
+                }
+                self.prune();
             }
             ClientMsg::SetLayout(bytes) => {
                 let own = self.windows.get(&client).copied();
-                if let Some(s) = self.sessions.iter_mut().find(|s| Some(s.id) == own) {
+                if let Some(s) = self.sessions.iter_mut().find(|s| Some(s.id) == own).filter(|_| bytes.len() <= LAYOUT_MAX) {
                     s.layout = bytes;
                 }
             }
@@ -358,22 +620,29 @@ impl Daemon {
                 p.term.write(&bytes);
                 p.wrote = Instant::now();
                 p.tracker.output(&bytes, Instant::now());
-                p.watchers.retain(|c| self.clients.get(c).is_some_and(|tx| tx.send(ServerMsg::Output { pane: id, bytes: bytes.clone() }).is_ok()));
+                if p.watchers.is_empty() {
+                    return;
+                }
+                let (clients, frame) = (&self.clients, ServerMsg::Output { pane: id, bytes }.encode());
+                // A watcher with much unsent is not sent more to pile up:
+                // it is given the pane afresh once it has caught up.
+                let (keeping_up, behind): (Vec<ClientId>, Vec<ClientId>) = p.watchers.iter().partition(|c| clients.all.get(c).is_none_or(|out| out.waiting.output.load(Relaxed) <= LAG_MAX));
+                p.lagging.extend(behind);
+                p.watchers = keeping_up.into_iter().filter(|c| clients.push(*c, frame.clone(), true)).collect();
             }
             Event::Closed(id) => {
                 if self.panes.remove(&id).is_some() {
                     // Everyone hears about it, so no client keeps a dead pane in its layout.
-                    for tx in self.clients.values() {
-                        let _ = tx.send(ServerMsg::Exited { pane: id });
-                    }
+                    self.clients.everyone(&ServerMsg::Exited { pane: id });
                 }
                 self.prune();
             }
             Event::Client(id, Some(msg)) => self.handle(id, msg),
             Event::Client(id, None) => {
-                self.clients.remove(&id);
+                self.clients.all.remove(&id);
                 for p in self.panes.values_mut() {
                     p.watchers.retain(|c| *c != id);
+                    p.lagging.retain(|c| *c != id);
                 }
                 // The session a window leaves is the first to come back.
                 if let Some(session) = self.windows.remove(&id) {
@@ -435,10 +704,10 @@ fn about(shells: impl Iterator<Item = String>) -> String {
 /// already owns the pipe.
 pub async fn serve(pipe: &str) -> io::Result<()> {
     let mut server = Listener::bind(pipe)?;
-    let (events, mut inbox) = mpsc::unbounded_channel();
-    let mut d = Daemon { panes: HashMap::new(), clients: HashMap::new(), sessions: Vec::new(), windows: HashMap::new(), next_session: 1, leaves: 0, next_pane: 1, scrollback: 10_000, events: events.clone() };
+    let (events, mut inbox) = mpsc::channel(EVENTS_MAX);
+    let mut d = Daemon { panes: HashMap::new(), clients: Clients::default(), sessions: Vec::new(), windows: HashMap::new(), next_session: 1, leaves: 0, next_pane: 1, scrollback: 10_000, events: events.clone() };
     let (mut next_client, mut served) = (1u64, false);
-    let started = Instant::now();
+    let (started, mut accept_from) = (Instant::now(), Instant::now());
     // A pseudo-terminal does not always close its output when the shell
     // exits (ConPTY never does; elsewhere a program left running keeps it
     // open), so watch the children and close theirs; the readers then finish.
@@ -453,34 +722,58 @@ pub async fn serve(pipe: &str) -> io::Result<()> {
                     }
                 }
                 d.sync_status(); // busy panes go idle as time passes
+                d.catch_up();
             }
-            connected = server.accept() => {
-                let stream = connected?;
+            // After a connection that failed, the next is taken a moment later.
+            connected = server.accept(), if Instant::now() >= accept_from => {
+                let stream = match connected {
+                    Ok(stream) => stream,
+                    // One that could not be taken is not the end of the shells.
+                    Err(e) => {
+                        eprintln!("beacon: session daemon: a connection could not be taken: {e}");
+                        accept_from = Instant::now() + Duration::from_millis(50);
+                        continue;
+                    }
+                };
                 let (mut r, mut w) = tokio::io::split(stream);
                 let id = next_client;
                 next_client += 1;
                 served = true;
-                let (tx, mut outbox) = mpsc::unbounded_channel::<ServerMsg>();
-                d.clients.insert(id, tx);
-                tokio::spawn(async move {
-                    while let Some(msg) = outbox.recv().await {
-                        if write_frame(&mut w, msg.encode()).await.is_err() {
-                            break;
-                        }
-                    }
-                });
+                let (frames, mut outbox) = mpsc::unbounded_channel::<(Frame, bool)>();
+                let (gone, let_go) = oneshot::channel::<()>();
+                let waiting = Arc::new(Waiting::default());
+                d.clients.all.insert(id, Outbox { frames, waiting: waiting.clone(), _gone: gone });
                 let events = events.clone();
                 tokio::spawn(async move {
-                    loop {
-                        let msg = match read_frame(&mut r).await {
-                            Ok((ty, payload)) => ClientMsg::decode(ty, &payload).ok(),
-                            Err(_) => None,
-                        };
-                        let gone = msg.is_none();
-                        if events.send(Event::Client(id, msg)).is_err() || gone {
-                            break;
+                    let writer = async {
+                        while let Some((frame, live)) = outbox.recv().await {
+                            let n = frame.1.len();
+                            let written = write_frame(&mut w, frame).await;
+                            waiting.all.fetch_sub(n, Relaxed);
+                            if live {
+                                waiting.output.fetch_sub(n, Relaxed);
+                            }
+                            if written.is_err() {
+                                break;
+                            }
                         }
+                    };
+                    let reader = async {
+                        while let Ok((ty, payload)) = read_frame(&mut r).await {
+                            let Ok(msg) = ClientMsg::decode(ty, &payload) else { break };
+                            if events.send(Event::Client(id, Some(msg))).await.is_err() {
+                                break;
+                            }
+                        }
+                    };
+                    // The client going, in either direction, or being let
+                    // go of ends the connection.
+                    tokio::select! {
+                        _ = writer => {}
+                        _ = reader => {}
+                        _ = let_go => {}
                     }
+                    let _ = events.send(Event::Client(id, None)).await;
                 });
             }
             Some(event) = inbox.recv() => {
@@ -488,7 +781,8 @@ pub async fn serve(pipe: &str) -> io::Result<()> {
                 d.sync_status();
             }
         }
-        if d.panes.is_empty() && d.clients.is_empty() && (served || started.elapsed() > IDLE_START) {
+        d.clients.drop_stalled();
+        if d.panes.is_empty() && d.clients.all.is_empty() && (served || started.elapsed() > IDLE_START) {
             return Ok(());
         }
     }
@@ -501,7 +795,8 @@ pub fn run(pipe: &str) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{about, last_lines, running};
+    use super::{RESET, about, last_lines, named, running, text_tail};
+    use beacon_vt::Terminal;
 
     #[test]
     fn a_session_says_what_its_shells_run_and_where() {
@@ -516,5 +811,47 @@ mod tests {
         assert_eq!(about(std::iter::empty()), "");
         assert_eq!(last_lines("one\n\ntwo  \nthree\n\n\n", 2), "two\nthree");
         assert_eq!(last_lines("", 8), "");
+    }
+
+    #[test]
+    fn session_names_are_checked_the_same_everywhere() {
+        assert_eq!(named("  work \u{11f} "), Some("work \u{11f}"));
+        for bad in ["", "  ", "+", "+new", " +work", "a\nb", "a\x1b[0m", "tab\there"] {
+            assert_eq!(named(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_text_sent_is_the_end_and_fits() {
+        assert_eq!(text_tail("a\nb\nc\n\n\n", 2, 100), "b\nc");
+        assert_eq!(text_tail("a\nb\nc", 0, 100), "a\nb\nc");
+        assert_eq!(text_tail("a\nb", 10, 100), "a\nb");
+        assert_eq!(text_tail("", 3, 100), "");
+        assert_eq!(text_tail("a\n\nb\n", 2, 100), "\nb");
+        // Too much of it is cut at the front, to whole lines of whole characters.
+        assert_eq!(text_tail("first\nsecond\nthird", 0, 9), "third");
+        assert_eq!(text_tail("one\n\u{11f}\u{11f}\u{11f}\nend", 0, 9), "end");
+        assert_eq!(text_tail("no line ends here", 0, 4), "here");
+    }
+
+    #[test]
+    fn a_terminal_that_fell_behind_is_rebuilt_as_the_pane_is() {
+        let mut pane = Terminal::new(20, 5).unwrap();
+        pane.set_scrollback(1000);
+        let mut window = Terminal::new(20, 5).unwrap();
+        window.set_scrollback(1000);
+        for n in 0..40 {
+            pane.write(format!("line {n}\r\n").as_bytes());
+        }
+        window.write(&pane.format_state().unwrap());
+        assert_eq!(window.plain_text().unwrap(), pane.plain_text().unwrap());
+        // The pane goes on while the window gets none of it; what the
+        // window is then given leaves nothing of the old there twice.
+        for n in 40..90 {
+            pane.write(format!("\x1b[31mlater {n}\x1b[0m\r\n").as_bytes());
+        }
+        window.write(RESET);
+        window.write(&pane.format_state().unwrap());
+        assert_eq!(window.plain_text().unwrap(), pane.plain_text().unwrap());
     }
 }

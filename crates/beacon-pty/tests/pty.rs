@@ -82,3 +82,20 @@ fn interactive_input_and_resize() {
     w.write_all(b"exit 7\r").unwrap();
     assert_eq!(pty.wait().unwrap(), 7);
 }
+
+#[test]
+fn the_exit_watch_returns_when_the_child_has_exited() {
+    let mut pty = Pty::spawn(&opts(sh::INTERACTIVE)).unwrap();
+    let _rx = pump(pty.take_reader().unwrap());
+    // Where the reader sees the exit itself, there is nothing to watch with.
+    let Some(watch) = pty.exit_watch() else { return assert_eq!(std::env::consts::FAMILY, "unix") };
+    let (tx, done) = mpsc::channel();
+    thread::spawn(move || {
+        watch();
+        let _ = tx.send(());
+    });
+    assert!(done.recv_timeout(Duration::from_millis(300)).is_err(), "not while the shell runs");
+    pty.kill().unwrap();
+    drop(pty); // it has a handle of its own
+    assert!(done.recv_timeout(Duration::from_secs(15)).is_ok());
+}

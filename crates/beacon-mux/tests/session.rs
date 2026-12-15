@@ -9,19 +9,25 @@ use std::time::{Duration, Instant};
 /// it to learn its directory and to ring the bell.
 #[cfg(windows)]
 mod os {
-    pub fn pipe() -> String {
-        format!(r"\\.\pipe\beacon-mux-test-{}", std::process::id())
+    pub fn pipe(test: &str) -> String {
+        format!(r"\\.\pipe\beacon-mux-test-{test}-{}", std::process::id())
     }
     pub const SHELL: &str = "cmd.exe /d /q /k prompt $G";
+    /// A program that runs for a while and reads nothing.
+    pub const DEAF: &str = "ping.exe -n 60 127.0.0.1";
+    /// What to type to have a file written out.
+    pub const SHOW: &str = "type";
     pub const WHERE: &[u8] = b"cd\r";
     pub const BELL: &[u8] = b"echo \x07\r";
 }
 #[cfg(unix)]
 mod os {
-    pub fn pipe() -> String {
-        std::env::temp_dir().join(format!("beacon-mux-test-{}.sock", std::process::id())).display().to_string()
+    pub fn pipe(test: &str) -> String {
+        std::env::temp_dir().join(format!("beacon-mux-test-{test}-{}.sock", std::process::id())).display().to_string()
     }
     pub const SHELL: &str = "env PS1=$ sh";
+    pub const DEAF: &str = "sleep 60";
+    pub const SHOW: &str = "cat";
     pub const WHERE: &[u8] = b"pwd\r";
     pub const BELL: &[u8] = b"printf '\\a'\r";
 }
@@ -62,7 +68,7 @@ fn until(client: &Client, term: &mut Terminal, pane: u64, needle: &str) {
 
 #[test]
 fn shells_outlive_their_clients() {
-    let pipe = os::pipe();
+    let pipe = os::pipe("shells");
     let daemon = {
         let pipe = pipe.clone();
         std::thread::spawn(move || beacon_mux::daemon::run(&pipe))
@@ -113,13 +119,16 @@ fn shells_outlive_their_clients() {
     let mut script = connect(&pipe);
     assert_eq!(script.list().unwrap().iter().map(|p| p.id).collect::<Vec<_>>(), vec![pane]);
     assert!(script.read(pane).unwrap().contains("second-marker"));
+    // Asked for the end of it, the daemon sends no more than that.
+    let (all, end) = (script.read(pane).unwrap(), script.read_tail(pane, 2).unwrap());
+    assert!(end.lines().count() == 2 && all.ends_with(&end) && all.len() > end.len(), "{end:?} of {all:?}");
     assert!(script.read(pane + 100).is_err(), "no such pane");
     let home = std::env::temp_dir().canonicalize().unwrap().display().to_string().trim_start_matches(r"\\?\").to_string();
     let extra = script.spawn_wait_in(os::SHELL, 60, 10, &home, "helper").unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match second.wait(Duration::from_millis(200)) {
-            Some(Event::Added { pane: p, cols: 60, rows: 10, label }) if p == extra && label == "helper" => break,
+            Some(Event::Added { pane: p, cols: 60, rows: 10, label, cwd }) if p == extra && label == "helper" && cwd == home => break,
             _ => assert!(Instant::now() < deadline, "the new pane was not announced"),
         }
     }
@@ -266,5 +275,169 @@ fn shells_outlive_their_clients() {
         }
     }
     drop(second);
+    daemon.join().unwrap().unwrap();
+}
+
+/// Wait for the windows that have left to be seen to have left.
+fn until_left(script: &mut Client, session: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while script.sessions().unwrap().iter().any(|s| s.name == session && s.windows > 0) {
+        assert!(Instant::now() < deadline, "the daemon never noticed the window closing");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_tab_moves_whole() {
+    let pipe = os::pipe("tabs");
+    let daemon = {
+        let pipe = pipe.clone();
+        std::thread::spawn(move || beacon_mux::daemon::run(&pipe))
+    };
+    let mut from = window(&pipe, beacon_mux::ATTACH_AUTO);
+    assert!(from.pending_tabs.is_empty());
+    let home = std::env::temp_dir().canonicalize().unwrap().display().to_string().trim_start_matches(r"\\?\").to_string();
+    let a = from.spawn_wait_in(os::SHELL, 80, 24, &home, "left").unwrap();
+    let b = from.spawn_wait(os::SHELL, 40, 24).unwrap();
+    let mut to = window(&pipe, "work");
+
+    // To a session a window shows: that window gets the tab in one piece,
+    // with its panes as they are and what the sender said of it. A pane
+    // that is not there is left out.
+    from.move_tab(&[a, b, b + 100, a], "work", b"split, named, blue");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match to.wait(Duration::from_millis(200)) {
+            Some(Event::AddedTab { panes, tab }) => {
+                assert_eq!(panes.iter().map(|p| (p.id, p.cols, p.session.as_str(), p.label.as_str(), p.cwd.as_str())).collect::<Vec<_>>(), vec![(a, 80, "work", "left", home.as_str()), (b, 40, "work", "", "")]);
+                assert_eq!(tab, b"split, named, blue");
+                break;
+            }
+            Some(Event::Added { .. }) => panic!("the tab came a pane at a time"),
+            _ => assert!(Instant::now() < deadline, "the tab did not arrive"),
+        }
+    }
+    assert!(from.list().unwrap().is_empty(), "the sender lets go of all of it");
+    assert_eq!(to.list().unwrap().iter().map(|p| p.id).collect::<Vec<_>>(), vec![a, b]);
+    while let Some(event) = to.wait(Duration::from_millis(50)) {
+        assert!(!matches!(event, Event::Added { .. } | Event::AddedTab { .. }), "told twice: {event:?}");
+    }
+
+    // A session's name is checked wherever one is given.
+    for bad in ["+new", "+", " ", "two\nlines"] {
+        let refused = from.spawn_wait_to(os::SHELL, 80, 24, "", "", bad).expect_err(bad);
+        assert!(refused.to_string().contains("name"), "{bad:?}: {refused}");
+        to.move_tab(&[a, b], bad, b"nowhere");
+        to.move_pane(a, bad);
+    }
+    assert_eq!(to.list().unwrap().iter().map(|p| p.id).collect::<Vec<_>>(), vec![a, b], "nothing moved to a session that cannot be");
+    let c = from.spawn_wait_to(os::SHELL, 80, 24, "", "", "  later ").unwrap();
+    assert_eq!(to.sessions().unwrap().iter().map(|s| (s.name.as_str(), s.panes)).collect::<Vec<_>>(), vec![("1", 0), ("work", 2), ("later", 1)], "a name is kept without the space around it");
+
+    // To a session no window shows: the tabs are kept for the window that
+    // next shows it, and given to it once. One whose shells have all
+    // ended by then is not.
+    let d = to.spawn_wait(os::SHELL, 80, 24).unwrap();
+    to.move_tab(&[d], "later", b"gone by then");
+    to.move_tab(&[a, b], "later", b"kept for later");
+    to.kill(d);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while to.sessions().unwrap().iter().find(|s| s.name == "later").map(|s| s.panes) != Some(3) {
+        assert!(Instant::now() < deadline, "the shell did not end: {:?}", to.sessions());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let later = window(&pipe, "later");
+    assert_eq!(later.pending_tabs, vec![b"kept for later".to_vec()]);
+    assert_eq!(later.panes.iter().map(|p| p.id).collect::<Vec<_>>(), vec![a, b, c]);
+    assert!(later.layout.is_empty(), "the tabs are not put into the layout");
+    drop(later);
+    until_left(&mut to, "later");
+    let mut later = window(&pipe, "later");
+    assert!(later.pending_tabs.is_empty(), "given once");
+    assert_eq!(later.panes.len(), 3);
+
+    // A program that reads nothing of what is typed at it holds up
+    // nobody: the daemon goes on answering.
+    let deaf = later.spawn_wait(os::DEAF, 80, 24).unwrap();
+    for _ in 0..8 {
+        later.input(deaf, &vec![b'x'; 1 << 20]);
+    }
+    assert_eq!(later.list().unwrap().len(), 4);
+    later.input(a, b"echo still-typing\r");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !later.read_tail(a, 4).unwrap().contains("\nstill-typing") {
+        assert!(Instant::now() < deadline, "the other panes are not being typed into");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    for pane in [a, b, c, deaf] {
+        later.kill(pane);
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !later.list().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "the shells did not end");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop((from, to, later));
+    daemon.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_window_that_falls_behind_is_caught_up() {
+    let pipe = os::pipe("behind");
+    let daemon = {
+        let pipe = pipe.clone();
+        std::thread::spawn(move || beacon_mux::daemon::run(&pipe))
+    };
+    // More output than is kept for a window that takes none of it.
+    let file = std::env::temp_dir().join(format!("beacon-mux-test-behind-{}.txt", std::process::id()));
+    let mut much = String::new();
+    while much.len() < 28 << 20 {
+        much.push_str(&format!("{:07} the quick brown fox jumps over the lazy dog, again and again and again\n", much.len()));
+    }
+    much.push_str("the-end-of-it\n");
+    std::fs::write(&file, much).unwrap();
+
+    let mut watcher = window(&pipe, beacon_mux::ATTACH_AUTO);
+    let pane = watcher.spawn_wait(os::SHELL, 80, 24).unwrap();
+    watcher.attach(pane);
+    // The window looks away, and the shell writes all of that.
+    let mut script = connect(&pipe);
+    script.input(pane, format!("{} \"{}\"\r", os::SHOW, file.display()).as_bytes());
+    let deadline = Instant::now() + Duration::from_secs(300);
+    while !script.read_tail(pane, 4).unwrap().contains("the-end-of-it\n") {
+        assert!(Instant::now() < deadline, "the shell never got through it: the daemon waited for the window");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    script.input(pane, b"echo caught-up\r");
+    // Looking again, the window is given the pane as it is now, in
+    // place of all it missed, and what comes after.
+    let mut term = Terminal::new(80, 24).unwrap();
+    let (mut replays, deadline) = (0, Instant::now() + Duration::from_secs(120));
+    while !term.plain_text().unwrap().contains("\ncaught-up\n") {
+        assert!(Instant::now() < deadline, "never caught up; screen:\n{}", term.plain_text().unwrap());
+        match watcher.wait(Duration::from_millis(200)) {
+            Some(Event::Replay { bytes, .. }) => {
+                replays += 1;
+                term.write(&bytes);
+            }
+            Some(Event::Output { bytes, .. }) => term.write(&bytes),
+            Some(Event::Disconnected) => panic!("the window was let go of"),
+            _ => {}
+        }
+    }
+    assert!(replays >= 2, "the window was sent everything it missed");
+    assert!(term.plain_text().unwrap().contains("the-end-of-it\n"));
+    let _ = std::fs::remove_file(&file);
+    script.kill(pane);
+    drop(script);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match watcher.wait(Duration::from_millis(200)) {
+            Some(Event::Exited { pane: p }) if p == pane => break,
+            _ => assert!(Instant::now() < deadline, "the shell did not exit"),
+        }
+    }
+    drop(watcher);
     daemon.join().unwrap().unwrap();
 }

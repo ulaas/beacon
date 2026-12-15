@@ -30,6 +30,15 @@ fn on_path(dir: &Path) -> bool {
     env::var_os("PATH").is_some_and(|path| env::split_paths(&path).any(|p| same(&p, dir)))
 }
 
+/// Where a program in the way is moved to: its whole name and `.old`
+/// (`beacon.exe.old`), which is the name the updater and the installer
+/// look for to clear away.
+fn aside_name(to: &Path) -> PathBuf {
+    let mut name = to.file_name().unwrap_or_default().to_os_string();
+    name.push(".old");
+    to.with_file_name(name)
+}
+
 /// Copy `from` to `to`. A program that is running cannot be overwritten
 /// on Windows, but it can be renamed: move the old one aside and try
 /// again, so installing works while Beacon or its session daemon runs.
@@ -38,7 +47,7 @@ fn replace(from: &Path, to: &Path) -> std::io::Result<Option<PathBuf>> {
     if !to.exists() {
         return Err(first);
     }
-    let aside = to.with_extension("old");
+    let aside = aside_name(to);
     let _ = fs::remove_file(&aside);
     fs::rename(to, &aside).map_err(|_| first)?;
     fs::copy(from, to)?;
@@ -180,6 +189,12 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_in_the_way_keeps_its_whole_name_before_old() {
+        assert_eq!(aside_name(Path::new("bin/beacon.exe")), Path::new("bin/beacon.exe.old"));
+        assert_eq!(aside_name(Path::new("bin/beacon")), Path::new("bin/beacon.old"));
+    }
 
     #[test]
     fn the_desktop_entry_runs_the_program_wherever_it_is() {

@@ -22,7 +22,7 @@ Version 1.0.1, December 2026.
   A new tab or split opens in the directory of the focused pane.
 - A menu on a right click of a tab: a name for it in place of the
   automatic one, a colour for its dot, from a few strong ones or from
-  a band of every hue, and closing it.
+  a band of every hue, and closing it. A middle click closes a tab too.
 - On Windows a new shell starts with the environment variables as they
   are set now, not as they were when Beacon started.
 - Scrollback search with a find bar that stays open, with its matches,

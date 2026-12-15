@@ -630,6 +630,14 @@ fn action_label(name: &str) -> String {
     label
 }
 
+/// Edits that take out of `[keys]` every entry for the key combination
+/// `chord` that spells it another way ("shift+ctrl+t" for "ctrl+shift+t"):
+/// the file may hold both, and the one last in its order would win.
+fn other_spellings(chord: &str, config: &Config) -> Vec<Edit> {
+    let same = Chord::parse(chord);
+    config.keys.keys().filter(|written| *written != chord && same.is_some() && Chord::parse(written) == same).map(|written| unset(&["keys", written])).collect()
+}
+
 /// Whether every word of `query` is somewhere in `text`, in any letter case.
 fn found(query: &str, text: &str) -> bool {
     if query.is_empty() { return true; }
@@ -778,9 +786,10 @@ pub struct Settings {
     /// The drop-down list that is open, its first row and its marked row.
     open: Option<Drop>,
     list_first: usize,
-    /// What the open list's setting was when the arrow keys first changed
-    /// it, for Escape to put back.
-    list_before: Option<String>,
+    /// What the file said of the open list's setting when the arrow keys
+    /// first changed it, for Escape to put back: None inside when it
+    /// said nothing, and the value in effect was the default.
+    list_before: Option<Option<String>>,
     list_marked: usize,
     /// Whether the pointer is over the open list.
     over_list: bool,
@@ -1037,7 +1046,7 @@ impl Settings {
         if value == now {
             return Vec::new();
         }
-        self.list_before.get_or_insert(now);
+        self.list_before.get_or_insert_with(|| Slot::Drop(drop).changed(cx.config).then_some(now));
         vec![if value.is_empty() { unset(drop.path()) } else { set(drop.path(), value) }]
     }
 
@@ -1154,6 +1163,7 @@ impl Settings {
             Ctl::KeyAdd(n) => self.recording = if self.recording == Some(n) { None } else { Some(n) },
             Ctl::KeyRemove(n) => {
                 if let Some(b) = cx.bindings.get(n) {
+                    edits.extend(other_spellings(&b.chord, cx.config));
                     // A built-in shortcut is switched off; one the user added is taken out.
                     edits.push(if keys::is_default(&b.chord) { set(&["keys", &b.chord], "none") } else { unset(&["keys", &b.chord]) });
                 }
@@ -1245,6 +1255,20 @@ impl Settings {
     }
 
     /// Whether a mouse drag is working a control.
+    /// What an input method is composing for the field being typed in.
+    pub fn preedit(&mut self, text: &str) {
+        if let Some((_, input)) = &mut self.focus {
+            input.preedit = text.to_string();
+        }
+    }
+
+    /// The field being typed in, for an input method to show its
+    /// candidates by.
+    pub fn typing_at(&self, frame: &Frame) -> Option<Rect> {
+        let (field, _) = self.focus.as_ref()?;
+        frame.rect(self.id_of(Ctl::Field(*field))?)
+    }
+
     pub fn dragging(&self) -> bool {
         self.drag.is_some()
     }
@@ -1266,6 +1290,10 @@ impl Settings {
     /// The wheel turned; positive `rows` is up.
     pub fn wheel(&mut self, rows: f32, cx: &Cx<'_>) {
         if self.open.is_some() && self.over_list {
+            // A wheel turned sideways comes as no rows: nothing moves.
+            if rows == 0.0 {
+                return;
+            }
             let max = self.choices(cx).len().saturating_sub(LIST_ROWS);
             self.list_first = (self.list_first as f32 - rows.signum() * rows.abs().ceil().max(1.0)).clamp(0.0, max as f32) as usize;
         } else {
@@ -1285,8 +1313,10 @@ impl Settings {
                 && let Some((name, _)) = keys::actions().nth(n)
             {
                 self.recording = None;
+                let mut edits = other_spellings(&chord, cx.config);
                 // Back to a built-in shortcut needs no entry of its own.
-                return vec![if keys::default_action(&chord) == Some(name) { unset(&["keys", &chord]) } else { set(&["keys", &chord], name) }];
+                edits.push(if keys::default_action(&chord) == Some(name) { unset(&["keys", &chord]) } else { set(&["keys", &chord], name) });
+                return edits;
             }
             return Vec::new(); // a modifier on its own, or a key that cannot be bound
         }
@@ -1366,9 +1396,10 @@ impl Settings {
                     self.query.clear();
                 }
                 // What the arrow keys tried out is taken back.
+                // A setting the file left alone is left out of it again.
                 let back = match (self.open, self.list_before.take()) {
-                    (Some(drop), Some(before)) if before.is_empty() => vec![unset(drop.path())],
-                    (Some(drop), Some(before)) => vec![set(drop.path(), before)],
+                    (Some(drop), Some(Some(before))) if !before.is_empty() => vec![set(drop.path(), before)],
+                    (Some(drop), Some(_)) => vec![unset(drop.path())],
                     _ => Vec::new(),
                 };
                 (self.focus, self.open) = (None, None);
@@ -1432,8 +1463,13 @@ impl Settings {
                 if !input.before_caret().is_empty() {
                     el = el.child(ui::text(input.before_caret(), px, t.text).font(font).truncate_start());
                 }
+                // What an input method is composing, before it is text.
+                if !input.preedit.is_empty() {
+                    el = el.child(ui::text(input.preedit.as_str(), px, t.accent).font(font).truncate_start());
+                }
                 el = el.child(El::default().w((1.5 * s).round().max(1.0)).h(16.0 * s).bg(t.accent));
-                if input.text().is_empty() {
+                if input.text().is_empty() && !input.preedit.is_empty() {
+                } else if input.text().is_empty() {
                     el = el.child(El::default().w(3.0 * s)).child(ui::text(placeholder, px, t.text_dim).font(font).truncate());
                 } else if !input.after_caret().is_empty() {
                     el = el.child(ui::text(input.after_caret(), px, t.text).font(font).truncate());
@@ -2673,6 +2709,20 @@ mod tests {
         rig.key(Some(KeyCode::Escape), NO_MODS, Some(EditKey::Escape), None);
         assert!(!rig.st.recording() && !rig.st.closed);
 
+        // Another spelling of the same keys in the file goes, or it would
+        // still win over what was recorded.
+        let file = "[keys]\n\"Shift + Ctrl+T\" = \"new-tab\"\n\"alt+left\" = \"none\"\n";
+        rig.load(file);
+        let split = keys::actions().position(|(name, _)| name == "split-right").unwrap();
+        rig.click(Ctl::KeyAdd(split));
+        let edits = rig.key(Some(KeyCode::KeyT), ctrl_shift, None, None);
+        assert_eq!(edits, vec![unset(&["keys", "Shift + Ctrl+T"]), set(&["keys", "ctrl+shift+t"], "split-right")]);
+        let config = Config::parse(&apply(file, &edits).unwrap()).unwrap();
+        assert_eq!((config.keys.len(), keys::Keymap::new(&config.keys).0.get(KeyCode::KeyT, ctrl_shift)), (2, Some(crate::shell::Action::SplitRight)));
+        rig.click(Ctl::KeyAdd(new_tab));
+        assert_eq!(rig.key(Some(KeyCode::KeyT), ctrl_shift, None, None), vec![unset(&["keys", "Shift + Ctrl+T"]), unset(&["keys", "ctrl+shift+t"])], "and when it goes back to the built-in one");
+        rig.load("");
+
         // Removing a built-in shortcut switches it off; removing an added one deletes it.
         let builtin = rig.bindings.iter().position(|b| b.label == "Ctrl+Shift+T").unwrap();
         assert_eq!(rig.click(Ctl::KeyRemove(builtin)), vec![set(&["keys", "ctrl+shift+t"], "none")]);
@@ -3004,6 +3054,43 @@ mod tests {
         // With nothing tried, Escape changes nothing.
         rig.click(Ctl::DropOpen(Drop::Shader(0)));
         assert!(rig.press_key(EditKey::Escape).is_empty());
+    }
+
+    #[test]
+    fn escape_from_a_list_leaves_the_file_saying_what_it_said() {
+        // The font in effect is the default, which the file does not name.
+        let mut rig = Rig::new();
+        rig.fonts.mono = "Consolas".into();
+        rig.click(Ctl::Page(Page::Text));
+        rig.click(Ctl::DropOpen(Drop::TerminalFont));
+        assert_eq!(rig.press_key(EditKey::Down), vec![set(&["font", "family"], "Courier New")]);
+        assert_eq!(rig.press_key(EditKey::Escape), vec![unset(&["font", "family"])], "the default is not written into the file");
+        // One the file names is put back by name.
+        rig.load("[font]\nfamily = \"Consolas\"\n");
+        rig.click(Ctl::DropOpen(Drop::TerminalFont));
+        rig.press_key(EditKey::Down);
+        assert_eq!(rig.press_key(EditKey::Escape), vec![set(&["font", "family"], "Consolas")]);
+        // The shell, which always has a value.
+        rig.load("");
+        rig.shells.push(("The default".into(), rig.config.shell.clone()));
+        rig.click(Ctl::Page(Page::Terminal));
+        rig.click(Ctl::DropOpen(Drop::Shell));
+        let tried = rig.press_key(EditKey::Up);
+        assert_eq!(tried.len(), 1, "{tried:?}");
+        assert_eq!(rig.press_key(EditKey::Escape), vec![unset(&["shell"])]);
+
+        // A wheel turned sideways does not move an open list.
+        rig.all = (0..20).map(|n| format!("Font {n:02}")).collect();
+        rig.click(Ctl::Page(Page::Text));
+        rig.click(Ctl::DropOpen(Drop::InterfaceFont));
+        let over = rig.point(Ctl::DropPick(rig.st.list_first), 0.5);
+        rig.st.hover(&rig.frame, over);
+        rig.st.wheel(-2.0, &cx!(rig));
+        let first = rig.st.list_first;
+        assert!(first > 0);
+        rig.st.wheel(0.0, &cx!(rig));
+        rig.st.wheel(-0.0, &cx!(rig));
+        assert_eq!(rig.st.list_first, first);
     }
 
     #[test]

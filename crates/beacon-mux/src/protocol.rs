@@ -10,10 +10,10 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Bumped whenever the messages change incompatibly.
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 
-/// Largest payload either side accepts.
-const MAX_FRAME: usize = 64 << 20;
+/// Largest payload either side accepts, and so the largest either sends.
+pub const MAX_FRAME: usize = 64 << 20;
 
 pub type PaneId = u64;
 
@@ -79,8 +79,9 @@ pub enum ClientMsg {
     Kill { pane: PaneId },
     /// Store the client's arrangement of panes, to give to the next client.
     SetLayout(Vec<u8>),
-    /// Ask for a pane's text, scrollback included. `req` comes back in the answer.
-    Read { req: u32, pane: PaneId },
+    /// Ask for a pane's text, scrollback included: its last `lines` lines,
+    /// or with 0 as much of it as a message holds. `req` comes back in the answer.
+    Read { req: u32, pane: PaneId, lines: u32 },
     /// How many lines of history every pane keeps, now and from now on.
     Scrollback { lines: u32 },
     /// Ask for the current list of panes.
@@ -92,6 +93,11 @@ pub enum ClientMsg {
     /// Put a pane into the session of this name, made if there is none.
     /// The window sending this lets go of the pane.
     Move { pane: PaneId, session: String },
+    /// Put the panes of one tab into the session of this name, made if
+    /// there is none, all at once. `tab` is the window's own account of
+    /// the tab, which the daemon passes on unread: to the window showing
+    /// that session, or to the next one that does.
+    MoveTab { panes: Vec<PaneId>, session: String, tab: Vec<u8> },
     /// End every shell of a session, and so the session.
     EndSession { name: String },
 }
@@ -99,20 +105,30 @@ pub enum ClientMsg {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServerMsg {
     /// `session` is the one the client was attached to, or empty.
-    Hello { version: u32, session: String, layout: Vec<u8>, panes: Vec<PaneInfo> },
+    /// `pending_tabs` are the tabs moved to it while no window showed
+    /// it, oldest first, each as [`ClientMsg::MoveTab`] gave it; they
+    /// are not in `layout`, and are given once.
+    Hello { version: u32, session: String, layout: Vec<u8>, pending_tabs: Vec<Vec<u8>>, panes: Vec<PaneInfo> },
     Spawned { req: u32, pane: PaneId },
     Error { req: u32, message: String },
     /// Terminal output that rebuilds the pane's state in a fresh terminal
     /// of the given size.
     Replay { pane: PaneId, cols: u16, rows: u16, bytes: Vec<u8> },
+    /// The start of a Replay too long for one message: any number of
+    /// these come before it, and their bytes before its own.
+    ReplayPart { pane: PaneId, bytes: Vec<u8> },
     Output { pane: PaneId, bytes: Vec<u8> },
     Exited { pane: PaneId },
     /// The answer to Read.
     Text { req: u32, text: String },
     /// The answer to List.
     Panes { req: u32, panes: Vec<PaneInfo> },
-    /// Another client started a pane.
-    Added { pane: PaneId, cols: u16, rows: u16, label: String },
+    /// Another client started a pane, or moved one here. `cwd` is the
+    /// directory it was started in, or empty.
+    Added { pane: PaneId, cols: u16, rows: u16, label: String, cwd: String },
+    /// Another client moved a whole tab here: its panes, and the tab as
+    /// [`ClientMsg::MoveTab`] gave it.
+    AddedTab { panes: Vec<PaneInfo>, tab: Vec<u8> },
     /// A pane became idle, busy or waiting.
     Status { pane: PaneId, status: Status },
     /// The answer to Sessions and RenameSession.
@@ -197,8 +213,12 @@ fn put_panes(p: &mut Vec<u8>, panes: &[PaneInfo]) {
 }
 
 fn put_string(p: &mut Vec<u8>, text: &str) {
-    p.extend((text.len() as u32).to_le_bytes());
-    p.extend(text.as_bytes());
+    put_bytes(p, text.as_bytes());
+}
+
+fn put_bytes(p: &mut Vec<u8>, bytes: &[u8]) {
+    p.extend((bytes.len() as u32).to_le_bytes());
+    p.extend(bytes);
 }
 
 fn unknown(ty: u8) -> io::Error {
@@ -261,9 +281,10 @@ impl ClientMsg {
                 p.extend(bytes);
                 6
             }
-            ClientMsg::Read { req, pane } => {
+            ClientMsg::Read { req, pane, lines } => {
                 p.extend(req.to_le_bytes());
                 p.extend(pane.to_le_bytes());
+                p.extend(lines.to_le_bytes());
                 7
             }
             ClientMsg::List { req } => {
@@ -279,6 +300,15 @@ impl ClientMsg {
                 p.extend(session.as_bytes());
                 23
             }
+            ClientMsg::MoveTab { panes, session, tab } => {
+                p.extend((panes.len() as u32).to_le_bytes());
+                for pane in panes {
+                    p.extend(pane.to_le_bytes());
+                }
+                put_string(&mut p, session);
+                p.extend(tab);
+                24
+            }
         };
         (ty, p)
     }
@@ -292,12 +322,13 @@ impl ClientMsg {
             21 => ClientMsg::RenameSession { req: r.u32()?, name: r.string()?, to: r.string()? },
             22 => ClientMsg::EndSession { name: r.text()? },
             23 => ClientMsg::Move { pane: r.u64()?, session: r.text()? },
+            24 => ClientMsg::MoveTab { panes: (0..r.u32()?).map(|_| r.u64()).collect::<io::Result<_>>()?, session: r.string()?, tab: r.rest() },
             2 => ClientMsg::Attach { pane: r.u64()? },
             3 => ClientMsg::Input { pane: r.u64()?, bytes: r.rest() },
             4 => ClientMsg::Resize { pane: r.u64()?, cols: r.u16()?, rows: r.u16()?, cell_w: r.u16()?, cell_h: r.u16()? },
             5 => ClientMsg::Kill { pane: r.u64()? },
             6 => ClientMsg::SetLayout(r.rest()),
-            7 => ClientMsg::Read { req: r.u32()?, pane: r.u64()? },
+            7 => ClientMsg::Read { req: r.u32()?, pane: r.u64()?, lines: r.u32()? },
             8 => ClientMsg::List { req: r.u32()? },
             9 => ClientMsg::Scrollback { lines: r.u32()? },
             other => return Err(unknown(other)),
@@ -340,13 +371,26 @@ impl ServerMsg {
                 put_string(&mut p, what);
                 34
             }
-            ServerMsg::Hello { version, session, layout, panes } => {
+            ServerMsg::Hello { version, session, layout, pending_tabs, panes } => {
                 p.extend(version.to_le_bytes());
                 put_string(&mut p, session);
-                p.extend((layout.len() as u32).to_le_bytes());
-                p.extend(layout);
+                put_bytes(&mut p, layout);
+                p.extend((pending_tabs.len() as u32).to_le_bytes());
+                for tab in pending_tabs {
+                    put_bytes(&mut p, tab);
+                }
                 put_panes(&mut p, panes);
                 10
+            }
+            ServerMsg::AddedTab { panes, tab } => {
+                put_bytes(&mut p, tab);
+                put_panes(&mut p, panes);
+                35
+            }
+            ServerMsg::ReplayPart { pane, bytes } => {
+                p.extend(pane.to_le_bytes());
+                p.extend(bytes);
+                36
             }
             ServerMsg::Spawned { req, pane } => {
                 p.extend(req.to_le_bytes());
@@ -384,11 +428,12 @@ impl ServerMsg {
                 put_panes(&mut p, panes);
                 17
             }
-            ServerMsg::Added { pane, cols, rows, label } => {
+            ServerMsg::Added { pane, cols, rows, label, cwd } => {
                 p.extend(pane.to_le_bytes());
                 p.extend(cols.to_le_bytes());
                 p.extend(rows.to_le_bytes());
-                p.extend(label.as_bytes());
+                put_string(&mut p, label);
+                put_string(&mut p, cwd);
                 18
             }
             ServerMsg::Status { pane, status } => {
@@ -405,13 +450,16 @@ impl ServerMsg {
         Ok(match ty {
             10 => {
                 let (version, session, layout) = (r.u32()?, r.string()?, r.sized()?.to_vec());
-                ServerMsg::Hello { version, session, layout, panes: r.panes()? }
+                let pending_tabs = (0..r.u32()?).map(|_| r.sized().map(<[u8]>::to_vec)).collect::<io::Result<_>>()?;
+                ServerMsg::Hello { version, session, layout, pending_tabs, panes: r.panes()? }
             }
             30 => ServerMsg::Sessions { req: r.u32()?, sessions: r.sessions()? },
             31 => ServerMsg::Renamed { name: r.text()? },
             32 => ServerMsg::Taken { session: r.text()? },
             33 => ServerMsg::Raise,
             34 => ServerMsg::Calling { session: r.string()?, what: r.string()? },
+            35 => ServerMsg::AddedTab { tab: r.sized()?.to_vec(), panes: r.panes()? },
+            36 => ServerMsg::ReplayPart { pane: r.u64()?, bytes: r.rest() },
             11 => ServerMsg::Spawned { req: r.u32()?, pane: r.u64()? },
             12 => ServerMsg::Error { req: r.u32()?, message: r.text()? },
             13 => ServerMsg::Replay { pane: r.u64()?, cols: r.u16()?, rows: r.u16()?, bytes: r.rest() },
@@ -419,14 +467,19 @@ impl ServerMsg {
             15 => ServerMsg::Exited { pane: r.u64()? },
             16 => ServerMsg::Text { req: r.u32()?, text: r.text()? },
             17 => ServerMsg::Panes { req: r.u32()?, panes: r.panes()? },
-            18 => ServerMsg::Added { pane: r.u64()?, cols: r.u16()?, rows: r.u16()?, label: r.text()? },
+            18 => ServerMsg::Added { pane: r.u64()?, cols: r.u16()?, rows: r.u16()?, label: r.string()?, cwd: r.string()? },
             19 => ServerMsg::Status { pane: r.u64()?, status: Status::from_u8(r.take(1)?[0]) },
             other => return Err(unknown(other)),
         })
     }
 }
 
+/// Fails with `InvalidInput`, having written nothing, for a payload the
+/// other side would refuse: that would end the connection.
 pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, (ty, payload): (u8, Vec<u8>)) -> io::Result<()> {
+    if payload.len() > MAX_FRAME {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "frame too large"));
+    }
     let mut head = [0u8; 5];
     head[0] = ty;
     head[1..].copy_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -466,7 +519,11 @@ mod tests {
             ClientMsg::Resize { pane: 3, cols: 80, rows: 24, cell_w: 9, cell_h: 18 },
             ClientMsg::Kill { pane: u64::MAX },
             ClientMsg::SetLayout(b"{\"tabs\":[]}".to_vec()),
-            ClientMsg::Read { req: 9, pane: 3 },
+            ClientMsg::Read { req: 9, pane: 3, lines: 0 },
+            ClientMsg::Read { req: 9, pane: 3, lines: 200 },
+            ClientMsg::Move { pane: 3, session: "work".into() },
+            ClientMsg::MoveTab { panes: vec![3, 4], session: "work".into(), tab: b"{\"name\":\"api\"}".to_vec() },
+            ClientMsg::MoveTab { panes: vec![], session: String::new(), tab: vec![] },
             ClientMsg::List { req: 10 },
             ClientMsg::Scrollback { lines: 50_000 },
         ];
@@ -475,8 +532,8 @@ mod tests {
             assert_eq!(ClientMsg::decode(ty, &p).unwrap(), m);
         }
         let server = [
-            ServerMsg::Hello { version: VERSION, session: "1".into(), layout: vec![1, 2, 3], panes: vec![PaneInfo { id: 1, cols: 80, rows: 24, title: "pwsh".into(), status: Status::Busy, label: "fix-login".into(), cwd: r"C:\work".into(), session: "1".into() }, PaneInfo { id: 9, cols: 200, rows: 60, title: String::new(), status: Status::Idle, label: String::new(), cwd: String::new(), session: "work".into() }] },
-            ServerMsg::Hello { version: VERSION, session: String::new(), layout: vec![], panes: vec![] },
+            ServerMsg::Hello { version: VERSION, session: "1".into(), layout: vec![1, 2, 3], pending_tabs: vec![vec![4, 5], vec![], vec![6]], panes: vec![PaneInfo { id: 1, cols: 80, rows: 24, title: "pwsh".into(), status: Status::Busy, label: "fix-login".into(), cwd: r"C:\work".into(), session: "1".into() }, PaneInfo { id: 9, cols: 200, rows: 60, title: String::new(), status: Status::Idle, label: String::new(), cwd: String::new(), session: "work".into() }] },
+            ServerMsg::Hello { version: VERSION, session: String::new(), layout: vec![], pending_tabs: vec![], panes: vec![] },
             ServerMsg::Sessions { req: 11, sessions: vec![SessionInfo { name: "1".into(), panes: 3, windows: 1, status: Status::Waiting, about: "nvim in notes".into(), idle: 0, shells: vec!["nvim in notes".into(), "cmd.exe".into()], screen: "$ ls\na  b".into() }, SessionInfo { name: "work".into(), panes: 0, windows: 0, status: Status::Idle, about: String::new(), idle: 4000, shells: Vec::new(), screen: String::new() }] },
             ServerMsg::Sessions { req: 12, sessions: vec![] },
             ServerMsg::Renamed { name: "work".into() },
@@ -491,12 +548,26 @@ mod tests {
             ServerMsg::Text { req: 9, text: "prompt> \u{11f}".into() },
             ServerMsg::Panes { req: 10, panes: vec![PaneInfo { id: 2, cols: 80, rows: 24, title: "top \u{2014} 1".into(), status: Status::Waiting, label: String::new(), cwd: String::new(), session: "work".into() }] },
             ServerMsg::Status { pane: 2, status: Status::Waiting },
-            ServerMsg::Added { pane: 5, cols: 100, rows: 30, label: "fix-login".into() },
+            ServerMsg::Added { pane: 5, cols: 100, rows: 30, label: "fix-login".into(), cwd: r"C:\work".into() },
+            ServerMsg::Added { pane: 5, cols: 100, rows: 30, label: String::new(), cwd: String::new() },
+            ServerMsg::AddedTab { panes: vec![PaneInfo { id: 2, cols: 80, rows: 24, title: "top".into(), status: Status::Busy, label: String::new(), cwd: "/work".into(), session: "work".into() }], tab: b"{}".to_vec() },
+            ServerMsg::AddedTab { panes: vec![], tab: vec![] },
+            ServerMsg::ReplayPart { pane: 4, bytes: b"\x1b[2J".to_vec() },
         ];
         for m in server {
             let (ty, p) = m.encode();
             assert_eq!(ServerMsg::decode(ty, &p).unwrap(), m);
         }
+    }
+
+    #[test]
+    fn a_frame_the_other_side_would_refuse_is_not_sent() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut wire = Vec::new();
+        let refused = rt.block_on(write_frame(&mut wire, (14, vec![0; MAX_FRAME + 1]))).unwrap_err();
+        assert_eq!((refused.kind(), wire.len()), (io::ErrorKind::InvalidInput, 0));
+        rt.block_on(write_frame(&mut wire, (14, vec![7; 3]))).unwrap();
+        assert_eq!(rt.block_on(read_frame(&mut wire.as_slice())).unwrap(), (14, vec![7; 3]));
     }
 
     #[test]

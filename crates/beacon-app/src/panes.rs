@@ -92,6 +92,13 @@ impl<T> Node<T> {
         }
     }
 
+    fn find_mut(&mut self, test: &impl Fn(&T) -> bool) -> Option<&mut T> {
+        match self {
+            Node::Leaf { item, .. } => test(item).then_some(item),
+            Node::Split { a, b, .. } => a.find_mut(test).or_else(|| b.find_mut(test)),
+        }
+    }
+
     fn fold<R>(&self, map: &impl Fn(&T) -> R, join: &impl Fn(R, R) -> R) -> R {
         match self {
             Node::Leaf { item, .. } => map(item),
@@ -293,6 +300,11 @@ impl<T> Tree<T> {
 
     pub fn get_mut(&mut self, id: PaneId) -> Option<&mut T> {
         self.root.as_mut()?.get_mut(id)
+    }
+
+    /// The first pane `test` holds for.
+    pub fn find_mut(&mut self, test: impl Fn(&T) -> bool) -> Option<&mut T> {
+        self.root.as_mut()?.find_mut(&test)
     }
 
     pub fn rect_of(&self, id: PaneId) -> Option<Rect> {

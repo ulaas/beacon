@@ -136,6 +136,18 @@ impl Painter {
         Painter { glyphs: Glyphs::new(font_px, fonts), selection: beacon_vt::Rgb { r: 0x2c, g: 0x44, b: 0x7a }, instances: Vec::new(), focused: true, cursor_on: true, cursor: None, min_contrast: 1.0, cells: Vec::new(), text: String::new() }
     }
 
+    /// Change the terminal font's size in physical pixels, for zooming
+    /// and a change of scale: see [`Glyphs::set_font_px`]. Everything
+    /// else stays as it is set.
+    pub fn set_font_px(&mut self, font_px: f32) {
+        self.glyphs.set_font_px(font_px);
+    }
+
+    /// Change the size and the font families: see [`Glyphs::set_fonts`].
+    pub fn set_fonts(&mut self, font_px: f32, fonts: Fonts) {
+        self.glyphs.set_fonts(font_px, fonts);
+    }
+
     /// Rebuild `instances` from `frame`, with the grid's top-left at
     /// `origin`. Returns the background colour to clear with.
     pub fn paint(&mut self, frame: &mut RenderState, origin: [f32; 2]) -> beacon_vt::Result<[f32; 3]> {

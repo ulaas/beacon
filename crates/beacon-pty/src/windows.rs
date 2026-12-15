@@ -16,7 +16,7 @@ use std::{
     sync::OnceLock,
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT},
     Security::{TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY},
     System::{
         Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
@@ -286,6 +286,22 @@ impl Pty {
 
     pub fn kill(&self) -> io::Result<()> {
         if unsafe { TerminateProcess(self.process.0, 1) } == 0 { Err(last_err()) } else { Ok(()) }
+    }
+
+    /// Something to run on a thread of its own, which returns when the
+    /// child has exited: see [`crate::Pty::exit_watch`]. It has a handle
+    /// to the process of its own, so it may outlive this.
+    pub fn exit_watch(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        let mut copy: HANDLE = ptr::null_mut();
+        // SAFETY: the process handle is open, and the copy is owned from here on.
+        if unsafe { DuplicateHandle(GetCurrentProcess(), self.process.0, GetCurrentProcess(), &mut copy, 0, 0, DUPLICATE_SAME_ACCESS) } == 0 {
+            return None;
+        }
+        let copy = Handle(copy);
+        Some(Box::new(move || {
+            let copy = copy; // the whole of it, which closes the handle after
+            unsafe { WaitForSingleObject(copy.0, INFINITE) };
+        }))
     }
 
     pub fn close(&mut self) {

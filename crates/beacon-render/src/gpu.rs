@@ -474,18 +474,24 @@ impl Renderer {
     }
 
     /// Upload new glyphs. Call once per frame after all instances are built
-    /// and before any drawing.
+    /// and before any drawing. Only the rows that changed are sent: all
+    /// of them after the atlas started over, a few for a new glyph.
+    ///
+    /// A frame that found the atlas full is drawn without some glyphs,
+    /// and the atlas starts over here: [`Glyphs::generation`] has
+    /// changed after this call when instances must be made again.
     pub fn upload_atlas(&mut self, queue: &wgpu::Queue, glyphs: &mut Glyphs) {
         self.text = glyphs.text_blend();
-        if glyphs.dirty {
+        if let Some(rows) = glyphs.take_dirty() {
+            let row_bytes = (ATLAS_SIZE * 4) as usize;
             queue.write_texture(
-                wgpu::TexelCopyTextureInfo { texture: &self.atlas, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                glyphs.pixels(),
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(ATLAS_SIZE * 4), rows_per_image: Some(ATLAS_SIZE) },
-                wgpu::Extent3d { width: ATLAS_SIZE, height: ATLAS_SIZE, depth_or_array_layers: 1 },
+                wgpu::TexelCopyTextureInfo { texture: &self.atlas, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: rows.start, z: 0 }, aspect: wgpu::TextureAspect::All },
+                &glyphs.pixels()[rows.start as usize * row_bytes..rows.end as usize * row_bytes],
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(ATLAS_SIZE * 4), rows_per_image: Some(rows.len() as u32) },
+                wgpu::Extent3d { width: ATLAS_SIZE, height: rows.len() as u32, depth_or_array_layers: 1 },
             );
-            glyphs.dirty = false;
         }
+        glyphs.end_frame();
     }
 
     /// Draw a pane's cells into its offscreen texture, resizing it if needed.

@@ -57,7 +57,8 @@ pub fn place(repo: &Path, name: &str) -> Place {
 /// Run git in `dir` and return what it printed.
 pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let mut command = Command::new("git");
-    command.arg("-C").arg(dir).args(args);
+    // File names as they are, not with every letter beyond ASCII escaped.
+    command.arg("-C").arg(dir).args(["-c", "core.quotePath=false"]).args(args);
     #[cfg(windows)]
     {
         // This program has no console; do not let git open one.
@@ -197,20 +198,21 @@ pub fn settle_request(branch: &str, into: &str, files: &[String]) -> String {
 
 /// The files of a merge under way in `repo` that are still to settle.
 fn unsettled(repo: &Path) -> Vec<String> {
-    git(repo, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default().lines().filter(|f| !f.is_empty()).map(str::to_string).collect()
+    git(repo, &["diff", "--name-only", "--diff-filter=U", "-z"]).unwrap_or_default().split('\0').filter(|f| !f.is_empty()).map(str::to_string).collect()
 }
 
 fn merging(repo: &Path) -> bool {
     git(repo, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).is_ok()
 }
 
-/// The merge under way in the main checkout, if it is of this agent's branch.
+/// The merge under way in the main checkout, if it is of this agent's
+/// branch: of where the branch is, or of where it was before the agent
+/// went on committing.
 fn underway(pair: &Pair) -> Result<Stuck, String> {
     let Pair { repo, branch, into, .. } = pair;
-    let theirs = git(repo, &["rev-parse", "MERGE_HEAD"]).ok();
     if !merging(repo) {
         Err(format!("No merge is under way in {}.", repo.display()))
-    } else if theirs.is_none() || theirs != git(repo, &["rev-parse", branch]).ok() {
+    } else if git(repo, &["merge-base", "--is-ancestor", "MERGE_HEAD", branch]).is_err() {
         Err(format!("A merge of something other than {branch} is under way in {}. Finish or abort it first.", repo.display()))
     } else {
         Ok(Stuck::Underway { branch: branch.clone(), into: into.clone(), repo: repo.clone(), files: unsettled(repo) })
@@ -268,7 +270,10 @@ pub fn merge_finish(dir: &Path) -> Result<String, String> {
         Stuck::Underway { files, repo, .. } if !files.is_empty() => Err(format!("Still to settle in {}: {}. Settle each and git add it, then finish again.", repo.display(), listed(&files))),
         _ => {
             git(&pair.repo, &["commit", "--no-edit"]).map_err(|e| format!("Could not finish the merge: {e}"))?;
-            Ok(format!("Finished the merge of {} into {}.", pair.branch, pair.into))
+            // What the agent committed while the merge was under way is not in it.
+            let later: usize = git(&pair.repo, &["rev-list", "--count", &format!("HEAD..{}", pair.branch)]).ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+            let more = if later > 0 { format!(" {} has {} since; merge again for those.", pair.branch, count(later, "commit", "commits")) } else { String::new() };
+            Ok(format!("Finished the merge of {} into {}.{more}", pair.branch, pair.into))
         }
     }
 }
@@ -494,6 +499,44 @@ mod tests {
         assert_ne!(git(&repo, &["rev-parse", "HEAD"]).unwrap(), before);
         assert_eq!(git(&repo, &["rev-list", "--count", "HEAD..agent/fix"]).unwrap(), "0");
         assert!(settle_request("agent/fix", "master", &["a.txt".into()]).contains("Merge the branch master into your branch agent/fix"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_merge_under_way_is_still_the_agents_after_it_commits_again() {
+        let Some((home, repo, commit)) = scratch("later") else { return };
+        let (at, _) = prepare(&repo, "fix", None).unwrap();
+        // A name beyond ASCII comes back as it is, not escaped.
+        std::fs::write(at.path.join("\u{e7}ay.txt"), "one\n").unwrap();
+        commit(&at.path, "tea");
+        std::fs::write(repo.join("\u{e7}ay.txt"), "ONE\n").unwrap();
+        commit(&repo, "TEA");
+        let before = git(&repo, &["rev-parse", "HEAD"]).unwrap();
+        let stuck = merge_by_hand(&at.path).unwrap_err();
+        assert!(matches!(&stuck, Stuck::Underway { files, .. } if files == &["\u{e7}ay.txt".to_string()]), "{stuck:?}");
+
+        // The agent goes on working while the user settles the merge.
+        std::fs::write(at.path.join("b.txt"), "more\n").unwrap();
+        commit(&at.path, "more");
+        assert_eq!(merge(&at.path).unwrap_err(), stuck, "it is still this agent's merge");
+        assert!(merge_finish(&at.path).unwrap_err().contains("Still to settle"));
+        assert!(merge_abort(&at.path).unwrap().contains("is not merged"));
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"]).unwrap(), before);
+
+        // Finished, it says what came after; a merge of another branch is not the agent's.
+        merge_by_hand(&at.path).unwrap_err();
+        std::fs::write(at.path.join("c.txt"), "and more\n").unwrap();
+        commit(&at.path, "and more");
+        std::fs::write(repo.join("\u{e7}ay.txt"), "one and ONE\n").unwrap();
+        git(&repo, &["add", "-A"]).unwrap();
+        let done = merge_finish(&at.path).unwrap();
+        assert!(done.starts_with("Finished the merge of agent/fix into") && done.contains("agent/fix has 1 commit since"), "{done}");
+        let (other, _) = prepare(&repo, "other", Some(&before)).unwrap();
+        std::fs::write(other.path.join("\u{e7}ay.txt"), "another\n").unwrap();
+        commit(&other.path, "another");
+        merge_by_hand(&other.path).unwrap_err();
+        assert!(merge_abort(&at.path).unwrap_err().contains("something other than agent/fix"));
+        assert!(merge_abort(&other.path).is_ok());
         let _ = std::fs::remove_dir_all(&home);
     }
 

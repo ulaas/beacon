@@ -74,15 +74,19 @@ pub struct LayoutTab {
     pub command: Option<String>,
 }
 
+/// `path` with its leading `~` made the home directory. None when it
+/// has none, or there is no home directory to put there.
+fn from_home(path: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix("~").ok()?;
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).filter(|home| !home.is_empty()).map(PathBuf::from)?;
+    Some(if rest.as_os_str().is_empty() { home } else { home.join(rest) })
+}
+
 impl LayoutTab {
     /// The directory, with a leading `~` made the home directory.
     pub fn place(&self) -> Option<PathBuf> {
         let dir = self.dir.as_ref()?;
-        let home = || std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from);
-        match dir.strip_prefix("~") {
-            Ok(rest) => home().map(|home| if rest.as_os_str().is_empty() { home } else { home.join(rest) }),
-            Err(_) => Some(dir.clone()),
-        }
+        if dir.starts_with("~") { from_home(dir) } else { Some(dir.clone()) }
     }
 }
 
@@ -289,16 +293,35 @@ impl Config {
         Ok(c)
     }
 
-    /// Bring out-of-range values back into range.
+    /// Bring out-of-range values back into range. One that is no number
+    /// at all (`nan`, `inf`: clamping leaves a NaN as it is) becomes the
+    /// default.
     pub fn normalize(&mut self) {
-        self.window.opacity = self.window.opacity.clamp(0.0, 1.0);
-        self.window.tab_opacity = self.window.tab_opacity.clamp(0.0, 1.0);
-        self.window.padding = self.window.padding.clamp(0.0, 200.0);
-        self.font.size = self.font.size.clamp(6.0, 96.0);
-        self.font.line_height = self.font.line_height.clamp(1.0, 2.0);
-        self.window.dim_inactive = self.window.dim_inactive.clamp(0.0, 0.8);
-        self.theme.minimum_contrast = self.theme.minimum_contrast.clamp(1.0, 21.0);
+        let (window, font) = (WindowConfig::default(), FontConfig::default());
+        let within = |value: &mut f32, min: f32, max: f32, default: f32| *value = if value.is_finite() { value.clamp(min, max) } else { default };
+        within(&mut self.window.opacity, 0.0, 1.0, window.opacity);
+        within(&mut self.window.tab_opacity, 0.0, 1.0, window.tab_opacity);
+        within(&mut self.window.padding, 0.0, 200.0, window.padding);
+        within(&mut self.font.size, 6.0, 96.0, font.size);
+        within(&mut self.font.line_height, 1.0, 2.0, font.line_height);
+        within(&mut self.window.dim_inactive, 0.0, 0.8, window.dim_inactive);
+        within(&mut self.theme.minimum_contrast, 1.0, 21.0, 1.0);
         self.terminal.scrollback = self.terminal.scrollback.min(1_000_000);
+    }
+
+    /// What the file says that means nothing, though it reads as TOML:
+    /// a theme or a text colour by a name there is none of. Messages for
+    /// the user, as [`crate::keys::Keymap::new`] gives them for `[keys]`.
+    pub fn problems(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        if let Some(name) = self.theme.name.as_deref().filter(|name| crate::theme::Preset::find(name).is_none()) {
+            let known: Vec<&str> = crate::theme::PRESETS.iter().map(|p| p.id).collect();
+            problems.push(format!("[theme] \"{name}\" is not a theme, so {} is used; use one of: {}", known[0], known.join(", ")));
+        }
+        for name in self.theme.palette.keys().filter(|name| !crate::theme::PALETTE_NAMES.contains(&name.as_str())) {
+            problems.push(format!("[theme.palette] \"{name}\" is not a text colour; use one of: {}", crate::theme::PALETTE_NAMES.join(", ")));
+        }
+        problems
     }
 
     /// The file settings come from: the one named, or the default one.
@@ -338,10 +361,8 @@ impl Config {
         if crate::effects::named(file).is_some() {
             return None;
         }
-        if let Ok(rest) = file.strip_prefix("~")
-            && let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
-        {
-            return Some(PathBuf::from(home).join(rest));
+        if let Some(path) = from_home(file) {
+            return Some(path);
         }
         Some(match (&self.dir, file.is_relative()) {
             (Some(dir), true) => dir.join(file),
@@ -436,6 +457,34 @@ mod tests {
         assert!(c.window.translucent());
         assert_eq!(c.theme().accent, rgb(0xff8800));
         assert_eq!(c.fonts().mono, "Consolas");
+    }
+
+    #[test]
+    fn values_that_are_no_number_become_the_default() {
+        let c = Config::parse("[window]\nopacity = nan\ntab-opacity = inf\npadding = -inf\ndim-inactive = nan\n[font]\nsize = nan\nline-height = inf\n[theme]\nminimum-contrast = nan\n").unwrap();
+        let d = Config::default();
+        assert_eq!((c.window.opacity, c.window.tab_opacity, c.window.padding, c.window.dim_inactive), (d.window.opacity, d.window.tab_opacity, d.window.padding, d.window.dim_inactive));
+        assert_eq!((c.font.size, c.font.line_height, c.theme.minimum_contrast), (d.font.size, d.font.line_height, 1.0));
+        assert_eq!(Config::parse("").unwrap().theme.minimum_contrast, 1.0);
+    }
+
+    #[test]
+    fn names_there_are_none_of_are_problems() {
+        assert!(Config::parse("[theme]\nname = \" Ember\"\n[theme.palette]\nbright-red = \"#ff0000\"\n").unwrap().problems().is_empty());
+        let c = Config::parse("[theme]\nname = \"embr\"\n[theme.palette]\nredd = \"#ff0000\"\nbrightblue = \"#0000ff\"\n").unwrap();
+        let problems = c.problems();
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert!(problems[0].starts_with("[theme] \"embr\" is not a theme, so midnight is used; use one of: midnight, "), "{problems:?}");
+        assert!(problems[1].starts_with("[theme.palette] \"brightblue\" is not a text colour; use one of: black, red, ") && problems[2].contains("\"redd\""), "{problems:?}");
+        assert_eq!(c.theme().term_bg, Theme::midnight().term_bg);
+    }
+
+    #[test]
+    fn a_leading_tilde_is_the_home_directory() {
+        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap();
+        assert_eq!((from_home(Path::new("~")), from_home(Path::new("~/x/y.glsl"))), (Some(home.clone()), Some(home.join("x/y.glsl"))));
+        assert_eq!((from_home(Path::new("x/~")), from_home(Path::new("~x"))), (None, None));
+        assert_eq!(Config::default().shader_path(Path::new("~/glow.glsl")), Some(home.join("glow.glsl")));
     }
 
     #[test]

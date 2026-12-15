@@ -90,11 +90,12 @@ fn gather(dir: &Path) -> Result<Report, String> {
     }
     let mut lines = parse(&git(dir, &["diff", "--no-color", "--no-ext-diff", &base])?);
     // Files git does not know yet are new in full.
-    for name in git(dir, &["ls-files", "--others", "--exclude-standard"])?.lines().filter(|n| !n.is_empty()) {
+    for name in git(dir, &["ls-files", "--others", "--exclude-standard", "-z"])?.split('\0').filter(|n| !n.is_empty()) {
         counts.files += 1;
         lines.push(line(Kind::File, format!("{name}  (new, not yet added)")));
         let path = dir.join(name);
-        let text = std::fs::metadata(&path).ok().filter(|m| m.len() <= MOST_NEW).and_then(|_| std::fs::read(&path).ok()).and_then(|bytes| String::from_utf8(bytes).ok());
+        // Only a file is read: a pipe has no size and would never end.
+        let text = std::fs::metadata(&path).ok().filter(|m| m.is_file() && m.len() <= MOST_NEW).and_then(|_| std::fs::read(&path).ok()).and_then(|bytes| String::from_utf8(bytes).ok());
         match text {
             Some(text) => {
                 counts.added += text.lines().count();
@@ -207,6 +208,20 @@ mod tests {
         assert!(texts.contains(&"-two") && texts.contains(&"+2") && texts.contains(&"+four") && texts.contains(&"+file"), "{texts:?}");
         assert!(!texts.iter().any(|t| t.contains("theirs")));
         assert_eq!(got.lines.iter().filter(|l| l.kind == Kind::File).count(), 2);
+
+        // A new file with a name beyond ASCII is named as it is, and read.
+        std::fs::write(at.path.join("\u{e7}ay.txt"), "tea\n").unwrap();
+        let got = report(&at.path);
+        assert!(got.lines.contains(&line(Kind::File, "\u{e7}ay.txt  (new, not yet added)")) && got.lines.contains(&line(Kind::Added, "+tea")), "{:?}", got.lines);
+        // Something that is no file is not read: a pipe would never end.
+        #[cfg(unix)]
+        {
+            // Git passes over a pipe itself, but not a link to one.
+            let made = std::process::Command::new("mkfifo").arg(at.path.join("pipe")).status().is_ok_and(|s| s.success()) && std::os::unix::fs::symlink("pipe", at.path.join("link")).is_ok();
+            let got = report(&at.path);
+            let named = got.lines.iter().position(|l| l.text.starts_with("link  (new"));
+            assert!(!made || named.is_some_and(|i| got.lines.get(i + 1) == Some(&line(Kind::Note, "A large file, or not text."))), "{:?}", got.lines);
+        }
 
         // Somewhere that is no repository says so.
         assert!(report(&home).problem.is_some());

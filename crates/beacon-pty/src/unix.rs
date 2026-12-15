@@ -97,14 +97,22 @@ fn size(cols: u16, rows: u16) -> libc::winsize {
     libc::winsize { ws_col: cols, ws_row: rows, ws_xpixel: 0, ws_ypixel: 0 }
 }
 
+/// A pipe that no program started from here inherits.
 fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0; 2];
     // SAFETY: `fds` has room for the two descriptors, which are ours.
+    // Linux closes them on exec from the start, so no program started
+    // by another thread in between gets them; macOS has no `pipe2`.
     unsafe {
+        #[cfg(target_os = "linux")]
+        check(libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC))?;
+        #[cfg(not(target_os = "linux"))]
         check(libc::pipe(fds.as_mut_ptr()))?;
         let pair = (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]));
-        check(libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC))?;
-        check(libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC))?;
+        #[cfg(not(target_os = "linux"))]
+        for fd in fds {
+            check(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC))?;
+        }
         Ok(pair)
     }
 }
@@ -125,7 +133,11 @@ impl Pty {
         let (master, slave) = unsafe {
             check(libc::openpty(&mut master, &mut slave, ptr::null_mut(), ptr::null_mut(), &raw mut winsize))?;
             let pair = (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave));
+            // Neither end goes to a program started from here, by this
+            // call or any other: the child gets the child side as its
+            // standard streams, which are copies made without the flag.
             check(libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC))?;
+            check(libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC))?;
             // Input is UTF-8, so erasing a character erases all its bytes.
             let mut mode: libc::termios = mem::zeroed();
             if libc::tcgetattr(slave, &mut mode) == 0 {
@@ -150,13 +162,14 @@ impl Pty {
                 Ok(())
             });
         }
-        // The exit code is collected here, not by the standard library.
-        let pid = command.spawn()?.id() as libc::pid_t;
-        drop(command); // with our copies of the child side
-
+        // Everything that can fail is made before the child is: once it
+        // runs, there has to be a `Pty` that owns it.
         let (closed, closing) = pipe()?;
         let reader = Reader { master: File::from(master.try_clone()?), closed };
         let writer = File::from(master.try_clone()?);
+        // The exit code is collected here, not by the standard library.
+        let pid = command.spawn()?.id() as libc::pid_t;
+        drop(command); // with our copies of the child side
         Ok(Pty { master: Some(master), closing: Some(closing), pid, exited: OnceLock::new(), reader: Some(reader), writer: Some(writer) })
     }
 
@@ -228,11 +241,29 @@ impl Pty {
             self.closing = None;
         }
     }
+
+    /// Nothing to watch with: here the reader sees the end of the
+    /// stream when the child is gone.
+    pub fn exit_watch(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        None
+    }
 }
 
 impl Drop for Pty {
     fn drop(&mut self) {
         self.close();
+        // A child just told to go has rarely gone yet, and nobody is left
+        // to wait for it: without this it stays in the process table,
+        // dead, for as long as Beacon runs.
+        if !matches!(self.try_wait(), Ok(Some(_))) {
+            let pid = self.pid;
+            let _ = std::thread::Builder::new().name("pty-reap".into()).stack_size(64 * 1024).spawn(move || {
+                let mut status = 0;
+                // SAFETY: `status` is ours, and so is the child: only this
+                // thread waits for it from here on.
+                while unsafe { libc::waitpid(pid, &mut status, 0) } < 0 && last_err().kind() == io::ErrorKind::Interrupted {}
+            });
+        }
     }
 }
 

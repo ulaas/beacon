@@ -330,6 +330,42 @@ struct PaintCtx<'c, 'e> {
     ring: Option<(Id, Color)>,
     /// Pop-ups met on the way, with the rectangle of what they belong to.
     popups: Vec<(&'e El, Rect)>,
+    /// Whether the pointer changed how anything here looks.
+    lit: bool,
+}
+
+/// The texts cut to fit, by what decided the cut: finding one shapes
+/// the text a dozen times over, and every frame shows the same ones.
+#[derive(Default)]
+struct Fits {
+    by_look: std::collections::HashMap<FitLook, std::collections::HashMap<String, String>>,
+    kept: usize,
+}
+
+/// Which atlas measured ([`Glyphs::generation`]: another font or size
+/// is another atlas), the font, the size, bold, the width to fit, and
+/// which end is kept.
+type FitLook = (u64, Font, u32, bool, u32, bool);
+
+thread_local! {
+    static FITS: std::cell::RefCell<Fits> = std::cell::RefCell::default();
+}
+
+impl Fits {
+    /// A window being resized asks for a new width every frame.
+    const MOST: usize = 1024;
+
+    fn fit(&mut self, glyphs: &mut Glyphs, t: &Text, max_w: f32, keep_end: bool) -> &str {
+        let look = (glyphs.generation(), t.font, t.px.to_bits(), t.bold, max_w.to_bits(), keep_end);
+        if !self.by_look.get(&look).is_some_and(|fits| fits.contains_key(&t.content)) {
+            if self.kept >= Self::MOST {
+                *self = Fits::default();
+            }
+            self.kept += 1;
+            self.by_look.entry(look).or_default().insert(t.content.clone(), fit(glyphs, t, max_w, keep_end));
+        }
+        &self.by_look[&look][&t.content]
+    }
 }
 
 /// The longest prefix or suffix of the text that fits `max_w` with an ellipsis.
@@ -359,6 +395,8 @@ fn paint<'e>(ctx: &mut PaintCtx<'_, 'e>, el: &'e El, node: NodeId, ox: f32, oy: 
     let r = Rect { x: (ox + l.location.x).round(), y: (oy + l.location.y).round(), w: l.size.width.round(), h: l.size.height.round() };
     let hovered = el.id.is_some() && ctx.pointer.is_some_and(|(x, y)| r.contains(x, y) && ctx.clip.is_none_or(|c| c.contains(x, y)));
 
+    ctx.lit |= hovered && (el.hover_bg.is_some() || el.hover_fg.is_some());
+
     let bg = if hovered { el.hover_bg.or(el.bg) } else { el.bg };
     if let Some(color) = bg {
         let kind = if el.radius > 0.0 { KIND_ROUNDED } else { KIND_SOLID };
@@ -369,13 +407,15 @@ fn paint<'e>(ctx: &mut PaintCtx<'_, 'e>, el: &'e El, node: NodeId, ox: f32, oy: 
     }
     let fg = if hovered { el.hover_fg.or(inherited_fg) } else { inherited_fg };
     if let Some(t) = &el.text {
-        let fitted;
-        let mut shown = t.content.as_str();
-        if el.truncate && ctx.glyphs.measure(shown, t.font, t.px, t.bold).0 > r.w + 0.5 {
-            fitted = fit(ctx.glyphs, t, r.w, el.keep_end);
-            shown = &fitted;
+        let color = fg.unwrap_or(t.color);
+        if el.truncate && ctx.glyphs.measure(&t.content, t.font, t.px, t.bold).0 > r.w + 0.5 {
+            FITS.with_borrow_mut(|fits| {
+                let shown = fits.fit(ctx.glyphs, t, r.w, el.keep_end);
+                ctx.glyphs.push_run(shown, t.font, t.px, t.bold, r.x, r.y, color, ctx.out);
+            });
+        } else {
+            ctx.glyphs.push_run(&t.content, t.font, t.px, t.bold, r.x, r.y, color, ctx.out);
         }
-        ctx.glyphs.push_run(shown, t.font, t.px, t.bold, r.x, r.y, fg.unwrap_or(t.color), ctx.out);
     }
     if let Some(id) = el.id {
         ctx.frame.hits.push((id, r));
@@ -439,14 +479,45 @@ fn retain_in<T: Copy>(items: &mut [T], mut keep: impl FnMut(&mut T) -> bool) -> 
 /// What changes how elements look: the pointer, and the focus ring.
 type Looks = (Option<(f32, f32)>, Option<(Id, Color)>);
 
+/// One of the trees a frame is made of: the window's, or a pop-up's.
+struct Stage {
+    /// Where its interactive elements start in [`Frame::hits`].
+    first_hit: usize,
+    /// Whether the pointer changed how anything in it looks.
+    lit: bool,
+}
+
 /// Lay out `root` in a `size` window and append its draw instances to
-/// `out`. `pointer` is the pointer position, used for hover styling.
+/// `out`. `pointer` is the pointer position, used for hover styling:
+/// only what a click there would reach is styled, so nothing under a
+/// pop-up lights up through it.
 pub fn render(root: &El, size: (f32, f32), pointer: Option<(f32, f32)>, glyphs: &mut Glyphs, out: &mut Vec<Instance>) -> Frame {
+    let start = out.len();
+    let (frame, stages) = render_stages(root, size, pointer, &[], glyphs, out);
+    let Some((x, y)) = pointer else { return frame };
+    // Where a pop-up lands is known only once what it hangs from is
+    // painted. So when one turns out to take the pointer from something
+    // lit under it, which is rare, the frame is painted once more with
+    // the pointer kept from what is underneath.
+    let under = |i: usize| stages.get(i + 1).is_some_and(|above| frame.hits[above.first_hit..].iter().any(|(_, r)| r.contains(x, y)));
+    let dark: Vec<bool> = stages.iter().enumerate().map(|(i, stage)| stage.lit && under(i)).collect();
+    if !dark.contains(&true) {
+        return frame;
+    }
+    out.truncate(start);
+    render_stages(root, size, pointer, &dark, glyphs, out).0
+}
+
+/// Paint the window's tree and then every pop-up, each a stage over the
+/// ones before. A stage that `dark` names is painted with no pointer.
+fn render_stages(root: &El, size: (f32, f32), pointer: Option<(f32, f32)>, dark: &[bool], glyphs: &mut Glyphs, out: &mut Vec<Instance>) -> (Frame, Vec<Stage>) {
     let ring = root.ring;
     let mut frame = Frame::default();
+    let mut stages: Vec<Stage> = Vec::new();
     // Paint a tree whose root is `el`, with its corner at `at`, and
     // return the pop-ups found in it.
-    fn stage<'e>(el: &'e El, room: Option<(f32, f32)>, place: impl FnOnce(f32, f32) -> (f32, f32, bool), cx: Looks, glyphs: &mut Glyphs, out: &mut Vec<Instance>, frame: &mut Frame) -> Vec<(&'e El, Rect)> {
+    #[allow(clippy::too_many_arguments)]
+    fn stage<'e>(el: &'e El, room: Option<(f32, f32)>, place: impl FnOnce(f32, f32) -> (f32, f32, bool), cx: Looks, glyphs: &mut Glyphs, out: &mut Vec<Instance>, frame: &mut Frame, stages: &mut Vec<Stage>) -> Vec<(&'e El, Rect)> {
         let mut tree: TaffyTree<()> = TaffyTree::new();
         let node = build(&mut tree, el, glyphs, room);
         let available = match room {
@@ -463,11 +534,14 @@ pub fn render(root: &El, size: (f32, f32), pointer: Option<(f32, f32)>, glyphs: 
                 out.push(Instance { pos: [x - grow, y - grow + 4.0], size: [whole.width + 2.0 * grow, whole.height + 2.0 * grow], uv_pos: [el.radius + grow, 0.0], uv_size: [0.0; 2], color: [0.0, 0.0, 0.0, 0.07], kind: KIND_ROUNDED, clip: NO_CLIP });
             }
         }
-        let mut ctx = PaintCtx { tree: &tree, glyphs, out, frame, pointer: cx.0, clip: None, ring: cx.1, popups: Vec::new() };
+        let first_hit = frame.hits.len();
+        let mut ctx = PaintCtx { tree: &tree, glyphs, out, frame, pointer: cx.0, clip: None, ring: cx.1, popups: Vec::new(), lit: false };
         paint(&mut ctx, el, node, x, y, None);
+        stages.push(Stage { first_hit, lit: ctx.lit });
         ctx.popups
     }
-    let mut waiting: std::collections::VecDeque<(&El, Rect)> = stage(root, Some(size), |_, _| (0.0, 0.0, false), (pointer, ring), glyphs, out, &mut frame).into();
+    let seen = |stages: &Vec<Stage>| if dark.get(stages.len()).copied().unwrap_or(false) { None } else { pointer };
+    let mut waiting: std::collections::VecDeque<(&El, Rect)> = stage(root, Some(size), |_, _| (0.0, 0.0, false), (seen(&stages), ring), glyphs, out, &mut frame, &mut stages).into();
     while let Some((popup, anchor)) = waiting.pop_front() {
         // Under what it belongs to with their right edges in line, or
         // over it when there is no room below; always inside the window.
@@ -478,9 +552,9 @@ pub fn render(root: &El, size: (f32, f32), pointer: Option<(f32, f32)>, glyphs: 
             let y = if below + h <= size.1 - margin || above < margin { below.min(size.1 - h - margin).max(margin) } else { above };
             (x.round(), y.round(), true)
         };
-        waiting.extend(stage(popup, None, place, (pointer, ring), glyphs, out, &mut frame));
+        waiting.extend(stage(popup, None, place, (seen(&stages), ring), glyphs, out, &mut frame, &mut stages));
     }
-    frame
+    (frame, stages)
 }
 
 #[cfg(test)]
@@ -560,6 +634,50 @@ mod tests {
         // The button scrolled out of view takes its pop-up with it.
         let f = render(&page(40.0, 20.0), (300.0, 400.0), None, &mut g, &mut Vec::new());
         assert_eq!((f.rect(5), f.rect(50)), (None, None));
+    }
+
+    #[test]
+    fn nothing_lights_up_under_a_popup() {
+        let (red, green) = (rgb(0xff0000), rgb(0x00ff00));
+        // A button with a menu under it, which hangs over the row below.
+        let menu = col().w(120.0).h(90.0).bg(rgb(0x222222)).id(50).child(row().h(30.0).id(51).hover_bg(green));
+        let ui = col().child(row().h(30.0).child(spacer()).child(row().w(80.0).h(30.0).id(5).popup(menu))).child(row().h(200.0).id(10).hover_bg(red).hover_fg(red).child(text("row", 13.0, rgb(0xffffff))));
+        let mut g = glyphs();
+        let lit = |g: &mut Glyphs, at: (f32, f32)| {
+            let mut out = vec![Instance { pos: [0.0; 2], size: [0.0; 2], uv_pos: [0.0; 2], uv_size: [0.0; 2], color: [0.5; 4], kind: KIND_SOLID, clip: NO_CLIP }];
+            let f = render(&ui, (300.0, 400.0), Some(at), g, &mut out);
+            assert_eq!(out[0].color, [0.5; 4], "what was there before stays");
+            (f.hit(at.0, at.1), out.iter().any(|q| q.color == red), out.iter().any(|q| q.color == green), out.len())
+        };
+        // On the menu, over the row: the click is the menu's, and the row stays dark.
+        let (hit, row_lit, item_lit, drawn) = lit(&mut g, (250.0, 100.0));
+        assert_eq!((hit, row_lit, item_lit), (Some(50), false, false));
+        assert_eq!(lit(&mut g, (250.0, 40.0)), (Some(51), false, true, drawn + 1), "the menu's own item does light up");
+        // Beside the menu the row is the one under the pointer.
+        assert_eq!(lit(&mut g, (20.0, 100.0)), (Some(10), true, false, drawn + 1));
+    }
+
+    #[test]
+    fn a_fitted_text_is_cut_once_and_then_remembered() {
+        let title = "a very long title that cannot possibly fit";
+        let ui = |w: f32| row().child(row().w(w).h(30.0).child(text(title, 13.0, rgb(0xffffff)).truncate())).child(spacer());
+        let kept = || FITS.with_borrow(|fits| (fits.kept, fits.by_look.values().map(|fits| fits.len()).sum::<usize>()));
+        let mut g = glyphs();
+        let (mut first, mut again) = (Vec::new(), Vec::new());
+        render(&ui(90.0), (400.0, 30.0), None, &mut g, &mut first);
+        assert_eq!(kept(), (1, 1));
+        render(&ui(90.0), (400.0, 30.0), None, &mut g, &mut again);
+        assert_eq!(kept(), (1, 1));
+        assert_eq!(first.iter().map(|q| (q.pos, q.uv_pos)).collect::<Vec<_>>(), again.iter().map(|q| (q.pos, q.uv_pos)).collect::<Vec<_>>());
+        // Another width is another cut, and so is another atlas: its font may be another.
+        render(&ui(120.0), (400.0, 30.0), None, &mut g, &mut again);
+        render(&ui(120.0), (400.0, 30.0), None, &mut glyphs(), &mut again);
+        assert_eq!(kept(), (3, 3));
+        // It does not grow without end.
+        for w in 0..Fits::MOST {
+            render(&ui(130.0 + w as f32), (2000.0, 30.0), None, &mut g, &mut again);
+        }
+        assert!(kept().1 <= Fits::MOST);
     }
 
     #[test]

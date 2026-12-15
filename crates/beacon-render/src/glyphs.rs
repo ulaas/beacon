@@ -9,8 +9,24 @@ use crate::KIND_LCD;
 use crate::{Instance, KIND_COLOR, KIND_MASK, sprites};
 use cosmic_text::{Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent, Weight};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 pub const ATLAS_SIZE: u32 = 2048;
+
+/// The most graphemes other than ASCII kept per style: a program can
+/// print any number of different ones over time.
+const CELL_GRAPHEMES_MAX: usize = 8192;
+
+/// The least time between two atlases started over for being full, so
+/// that one frame with more glyphs than fit does not draw without end.
+const REFILL_EVERY: Duration = Duration::from_secs(1);
+
+/// A number no atlas has had before, here or in another [`Glyphs`].
+fn next_generation() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
+}
 
 #[derive(Clone, Copy)]
 struct GlyphQuad {
@@ -130,6 +146,7 @@ struct Raster {
     kind: u32,
 }
 
+#[derive(Default)]
 struct Run {
     quads: Vec<GlyphQuad>,
     width: f32,
@@ -148,12 +165,21 @@ pub struct Glyphs {
     /// in the middle of its line: see `lift`.
     lifts: HashMap<(Font, u32, bool), f32>,
     rasters: HashMap<CacheKey, Option<Raster>>,
+    /// Box-drawing and block sprites: one for every style of text.
+    sprites: HashMap<char, GlyphQuad>,
     curly: Option<GlyphQuad>,
+    /// A run made while the atlas was full, which is not kept.
+    spill: Run,
     pixels: Vec<u8>,
     shelf_x: u32,
     shelf_y: u32,
     shelf_h: u32,
-    pub(crate) dirty: bool,
+    /// The rows of the atlas written since the last upload: first, and one past the last.
+    dirty: Option<(u32, u32)>,
+    /// Something found no room in the atlas since the last frame ended.
+    full: bool,
+    refilled: Option<Instant>,
+    generation: u64,
     /// The platform's own rasteriser, where there is one.
     #[cfg(windows)]
     native: Option<crate::dwrite::DWrite>,
@@ -175,10 +201,40 @@ impl Glyphs {
         }
         fonts.db_mut().load_font_data(BUILT_IN_ICONS_FONT.to_vec());
         let families = families.installed(fonts.db());
+        let metrics = Self::cell_metrics(&mut fonts, font_px, &families);
+        Glyphs {
+            fonts,
+            swash: SwashCache::new(),
+            font_px,
+            families,
+            metrics,
+            cells: Default::default(),
+            runs: HashMap::new(),
+            lifts: HashMap::new(),
+            rasters: HashMap::new(),
+            sprites: HashMap::new(),
+            curly: None,
+            spill: Run::default(),
+            pixels: vec![0; (ATLAS_SIZE * ATLAS_SIZE * 4) as usize],
+            shelf_x: 1,
+            shelf_y: 1,
+            shelf_h: 0,
+            dirty: Some((0, ATLAS_SIZE)),
+            full: false,
+            refilled: None,
+            generation: next_generation(),
+            #[cfg(windows)]
+            native: crate::dwrite::DWrite::new(),
+            subpixel: false,
+        }
+    }
+
+    /// The cell of the monospace font at this size.
+    fn cell_metrics(fonts: &mut FontSystem, font_px: f32, families: &Fonts) -> CellMetrics {
         let cell_h = (font_px * families.line_height.clamp(1.0, 2.0)).round();
-        let mut buf = Buffer::new(&mut fonts, Metrics::new(font_px, cell_h));
+        let mut buf = Buffer::new(fonts, Metrics::new(font_px, cell_h));
         buf.set_text("M", &Attrs::new().family(Family::Name(&families.mono)), Shaping::Advanced, None);
-        buf.shape_until_scroll(&mut fonts, false);
+        buf.shape_until_scroll(fonts, false);
         let (mut w, mut baseline) = (font_px * 0.6, font_px);
         if let Some(run) = buf.layout_runs().next() {
             baseline = run.line_y;
@@ -186,25 +242,77 @@ impl Glyphs {
                 w = g.w;
             }
         }
-        Glyphs {
-            fonts,
-            swash: SwashCache::new(),
-            font_px,
-            families,
-            metrics: CellMetrics { w: w.round(), h: cell_h, baseline: baseline.round(), line: (font_px / 14.0).round().max(1.0) },
-            cells: Default::default(),
-            runs: HashMap::new(),
-            lifts: HashMap::new(),
-            rasters: HashMap::new(),
-            curly: None,
-            pixels: vec![0; (ATLAS_SIZE * ATLAS_SIZE * 4) as usize],
-            shelf_x: 1,
-            shelf_y: 1,
-            shelf_h: 0,
-            dirty: true,
-            #[cfg(windows)]
-            native: crate::dwrite::DWrite::new(),
-            subpixel: false,
+        CellMetrics { w: w.round(), h: cell_h, baseline: baseline.round(), line: (font_px / 14.0).round().max(1.0) }
+    }
+
+    /// Change the terminal font's size, in physical pixels, as zooming
+    /// and a change of the display's scale do. Everything read from the
+    /// system stays: this costs a fraction of making it all anew.
+    pub fn set_font_px(&mut self, font_px: f32) {
+        if font_px != self.font_px {
+            self.font_px = font_px;
+            self.resize();
+        }
+    }
+
+    /// Change the size and the families (and with them the line height)
+    /// together, for when the settings change. A family that is not
+    /// installed is replaced as in [`Glyphs::new`]. Fonts installed
+    /// since this was made are not seen: that takes a new one.
+    pub fn set_fonts(&mut self, font_px: f32, families: Fonts) {
+        self.families = families.installed(self.fonts.db());
+        self.font_px = font_px;
+        self.resize();
+    }
+
+    fn resize(&mut self) {
+        self.metrics = Self::cell_metrics(&mut self.fonts, self.font_px, &self.families);
+        // Its images are of glyphs at sizes that may never be asked for again.
+        self.swash = SwashCache::new();
+        self.reset();
+    }
+
+    /// Forget every glyph drawn and start the atlas over.
+    fn reset(&mut self) {
+        self.cells = Default::default();
+        self.runs.clear();
+        self.lifts.clear();
+        self.rasters.clear();
+        self.sprites.clear();
+        self.curly = None;
+        self.pixels.fill(0);
+        (self.shelf_x, self.shelf_y, self.shelf_h) = (1, 1, 0);
+        // All of it: what the old glyphs left must not show beside the new.
+        self.dirty = Some((0, ATLAS_SIZE));
+        self.full = false;
+        self.generation = next_generation();
+    }
+
+    /// A number that changes whenever the atlas is started over: on a
+    /// change of size, fonts or sub-pixel text, and after a frame that
+    /// found the atlas full. Instances made before the change point at
+    /// places that now hold other glyphs, so whoever keeps instances
+    /// from one frame to the next compares this after
+    /// [`crate::Renderer::upload_atlas`] and, when it differs, makes
+    /// them all again and draws another frame. No two atlases share a
+    /// number, not even those of different `Glyphs`.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The rows of the atlas to upload, if any changed since the last call.
+    pub(crate) fn take_dirty(&mut self) -> Option<std::ops::Range<u32>> {
+        self.dirty.take().map(|(first, end)| first..end)
+    }
+
+    /// Call when a frame's instances are all made and the atlas is
+    /// uploaded. A frame that found the atlas full was drawn without
+    /// some glyphs; the atlas starts over, so that the next frame has
+    /// room for what it shows, see [`Glyphs::generation`].
+    pub(crate) fn end_frame(&mut self) {
+        if std::mem::take(&mut self.full) && self.refilled.is_none_or(|at| at.elapsed() >= REFILL_EVERY) {
+            self.refilled = Some(Instant::now());
+            self.reset();
         }
     }
 
@@ -236,14 +344,7 @@ impl Glyphs {
         let on = false && on;
         if on != self.subpixel {
             self.subpixel = on;
-            self.cells = Default::default();
-            self.runs.clear();
-            self.lifts.clear();
-            self.rasters.clear();
-            self.curly = None;
-            self.pixels.fill(0);
-            (self.shelf_x, self.shelf_y, self.shelf_h) = (1, 1, 0);
-            self.dirty = true;
+            self.reset();
         }
     }
 
@@ -261,19 +362,28 @@ impl Glyphs {
         &self.pixels
     }
 
+    /// Room for `w` by `h` pixels. None when there is none left: `full`
+    /// is set then, nothing made from here on is kept, and the atlas
+    /// starts over when the frame ends.
     fn alloc(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+        if w + 2 > ATLAS_SIZE || h + 2 > ATLAS_SIZE {
+            return None; // larger than the atlas itself: an empty one has no room either
+        }
         if self.shelf_x + w + 1 > ATLAS_SIZE {
             self.shelf_x = 1;
             self.shelf_y += self.shelf_h + 1;
             self.shelf_h = 0;
         }
         if self.shelf_y + h + 1 > ATLAS_SIZE {
-            return None; // TODO: evict or grow when the atlas fills up
+            self.full = true;
+            return None;
         }
         let at = (self.shelf_x, self.shelf_y);
         self.shelf_x += w + 1;
         self.shelf_h = self.shelf_h.max(h);
-        self.dirty = true;
+        // Shelves only go down, so the rows written since an upload are one band.
+        let (first, end) = self.dirty.unwrap_or((at.1, at.1));
+        self.dirty = Some((first.min(at.1), end.max(at.1 + h)));
         Some(at)
     }
 
@@ -331,7 +441,10 @@ impl Glyphs {
                 Some(r) => *r,
                 None => {
                     let r = self.raster_glyph(phys.cache_key);
-                    self.rasters.insert(phys.cache_key, r);
+                    // A glyph that found no room is not a blank one.
+                    if r.is_some() || !self.full {
+                        self.rasters.insert(phys.cache_key, r);
+                    }
                     r
                 }
             };
@@ -389,10 +502,16 @@ impl Glyphs {
         // Box drawing and blocks: our own cell-sized sprites.
         let m = self.metrics;
         let mut chars = text.chars();
-        if let (Some(ch), None) = (chars.next(), chars.next())
-            && let Some(mask) = sprites::sprite(ch, m.w as u32, m.h as u32, m.line as u32)
-        {
-            return self.insert_mask(&mask, m.w as u32, m.h as u32).into_iter().collect();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            // A sprite is the same in bold and in italic: one place in the atlas for all.
+            if let Some(quad) = self.sprites.get(&ch) {
+                return vec![*quad];
+            }
+            if let Some(mask) = sprites::sprite(ch, m.w as u32, m.h as u32, m.line as u32) {
+                let quad = self.insert_mask(&mask, m.w as u32, m.h as u32);
+                self.sprites.extend(quad.map(|quad| (ch, quad)));
+                return quad.into_iter().collect();
+            }
         }
         self.shape_raster(text, Font::Mono, bold, italic, self.font_px, m.h, Some(m.baseline)).0
     }
@@ -401,24 +520,34 @@ impl Glyphs {
     #[allow(clippy::too_many_arguments)]
     pub fn push(&mut self, text: &str, bold: bool, italic: bool, x: f32, y: f32, color: [f32; 4], out: &mut Vec<Instance>) {
         let style = usize::from(bold) + 2 * usize::from(italic);
+        let place = |q: &GlyphQuad| Instance { pos: [x + q.dx, y + q.dy], size: [q.w, q.h], uv_pos: [q.uv[0], q.uv[1]], uv_size: [q.uv[2], q.uv[3]], color, kind: q.kind, clip: crate::NO_CLIP };
         let quads = if let [byte] = text.as_bytes() {
             let i = *byte as usize;
             if self.cells[style].ascii.is_empty() {
                 self.cells[style].ascii.resize_with(128, || None);
             }
             if self.cells[style].ascii[i].is_none() {
-                self.cells[style].ascii[i] = Some(self.rasterize_cell(text, bold, italic));
+                let quads = self.rasterize_cell(text, bold, italic);
+                if self.full {
+                    return out.extend(quads.iter().map(place)); // glyphs may be missing: not to be kept
+                }
+                self.cells[style].ascii[i] = Some(quads);
             }
             self.cells[style].ascii[i].as_ref().unwrap()
         } else if let Some(hit) = self.cells[style].other.get(text) {
             hit
         } else {
             let quads = self.rasterize_cell(text, bold, italic);
+            if self.full {
+                return out.extend(quads.iter().map(place));
+            }
+            // The glyphs stay in the atlas; only what says where is dropped.
+            if self.cells[style].other.len() >= CELL_GRAPHEMES_MAX {
+                self.cells[style].other.clear();
+            }
             self.cells[style].other.entry(text.to_owned()).or_insert(quads)
         };
-        for q in quads {
-            out.push(Instance { pos: [x + q.dx, y + q.dy], size: [q.w, q.h], uv_pos: [q.uv[0], q.uv[1]], uv_size: [q.uv[2], q.uv[3]], color, kind: q.kind, clip: crate::NO_CLIP });
-        }
+        out.extend(quads.iter().map(place));
     }
 
     fn run(&mut self, text: &str, font: Font, px: f32, bold: bool) -> &Run {
@@ -430,6 +559,11 @@ impl Glyphs {
             let lift = if font == Font::Icons { centring(&quads, height) } else { self.lift(font, px, bold, height) };
             for q in &mut quads {
                 q.dy += lift;
+            }
+            if self.full {
+                // Glyphs may be missing: good for this frame only.
+                self.spill = Run { quads, width: width.ceil(), height };
+                return &self.spill;
             }
             let runs = self.runs.entry(key).or_default();
             // Changing titles and input fields can generate unlimited unique runs.
@@ -459,7 +593,10 @@ impl Glyphs {
             let bottom = letters.iter().map(|q| q.dy + q.h).fold(f32::MIN, f32::max);
             ((height - top - bottom) / 2.0).round()
         };
-        self.lifts.insert(key, lift);
+        // Without both letters it is not the font's: not to be kept.
+        if !self.full {
+            self.lifts.insert(key, lift);
+        }
         lift
     }
 
@@ -522,6 +659,71 @@ mod tests {
             assert!(cache.ascii[b'A' as usize].is_some());
             assert_eq!(cache.other.len(), 3);
         }
+    }
+
+    #[test]
+    fn a_full_atlas_starts_over_and_nothing_stays_blank() {
+        use super::*;
+        let mut g = Glyphs::new(14.0, Fonts::platform_default());
+        let draw = |g: &mut Glyphs, text: &str, bold: bool| {
+            let mut out = Vec::new();
+            g.push(text, bold, false, 0.0, 0.0, [1.0; 4], &mut out);
+            out.into_iter().map(|q| q.uv_pos).collect::<Vec<_>>()
+        };
+        assert_eq!(g.take_dirty(), Some(0..ATLAS_SIZE), "a new atlas is uploaded whole");
+        // A sprite is drawn once, whatever the style of the text; only its rows are uploaded.
+        let line = draw(&mut g, "─", false);
+        assert_eq!((line.len(), g.sprites.len()), (1, 1));
+        assert_eq!(g.take_dirty(), Some(1..1 + g.metrics.h as u32));
+        assert_eq!((draw(&mut g, "─", true), g.sprites.len(), g.take_dirty()), (line.clone(), 1, None));
+
+        // No room left: what is asked for now is missing, and not kept as missing.
+        let before = g.generation();
+        g.shelf_y = ATLAS_SIZE - 2;
+        assert!(draw(&mut g, "│", false).is_empty() && draw(&mut g, "é", false).is_empty());
+        assert!(g.full && g.cells[0].other.len() == 1 && g.rasters.values().all(Option::is_some) && !g.sprites.contains_key(&'│'));
+        assert!(g.measure("title", Font::Ui, 13.0, false).1 > 0.0 && g.runs.is_empty() && g.lifts.is_empty());
+        assert_eq!((draw(&mut g, "─", false), g.generation()), (line, before), "what the frame already has stays where it is");
+        // The frame over, the atlas starts again, and the next frame draws it all.
+        g.end_frame();
+        assert_ne!(g.generation(), before);
+        assert_eq!((draw(&mut g, "│", false).len(), draw(&mut g, "─", true).len()), (1, 1));
+        assert!(!g.full && g.cells[0].other.contains_key("│"));
+        assert_eq!(g.take_dirty(), Some(0..ATLAS_SIZE), "and is uploaded whole");
+
+        // A frame that fills it again at once does not start it over without end.
+        let after = g.generation();
+        g.shelf_y = ATLAS_SIZE - 2;
+        assert!(draw(&mut g, "┼", false).is_empty());
+        g.end_frame();
+        assert_eq!((g.generation(), g.full), (after, false));
+        g.refilled = Some(Instant::now() - REFILL_EVERY);
+        assert!(draw(&mut g, "┼", false).is_empty());
+        g.end_frame();
+        assert_ne!(g.generation(), after);
+    }
+
+    #[test]
+    fn the_size_changes_in_place_to_what_a_new_one_would_be() {
+        use super::*;
+        let mut g = Glyphs::new(14.0, Fonts::platform_default());
+        let mut out = Vec::new();
+        g.push("A", false, false, 0.0, 0.0, [1.0; 4], &mut out);
+        g.push("─", false, false, 0.0, 0.0, [1.0; 4], &mut out);
+        g.take_dirty();
+        let before = g.generation();
+        g.set_font_px(14.0);
+        assert_eq!(g.generation(), before, "the same size changes nothing");
+        g.set_font_px(21.0);
+        let fresh = Glyphs::new(21.0, Fonts::platform_default());
+        let all = |m: CellMetrics| (m.w, m.h, m.baseline, m.line);
+        assert_eq!(all(g.metrics), all(fresh.metrics));
+        assert!(g.generation() != before && g.generation() != fresh.generation());
+        assert!(g.cells[0].ascii.is_empty() && g.sprites.is_empty() && g.rasters.is_empty());
+        assert_eq!(g.take_dirty(), Some(0..ATLAS_SIZE));
+        // The families and the line height change the same way.
+        g.set_fonts(21.0, Fonts { line_height: 2.0, ..Fonts::platform_default() });
+        assert_eq!(g.metrics.h, 42.0);
     }
 
     #[test]

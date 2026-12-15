@@ -2,12 +2,23 @@
 //! or a script) drives with plain calls and reads events from.
 
 use crate::os;
-use crate::protocol::{ClientMsg, PaneId, PaneInfo, ServerMsg, SessionInfo, VERSION, read_frame, write_frame};
+use crate::protocol::{ClientMsg, MAX_FRAME, PaneId, PaneInfo, ServerMsg, SessionInfo, VERSION, read_frame, write_frame};
+use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 use tokio::sync::mpsc as async_mpsc;
+
+/// How many events may wait to be taken with [`Client::poll`] and the
+/// like. With that many waiting, a window's connection reads no more
+/// until some are taken, and the daemon sees that it is behind.
+const EVENTS_MAX: usize = 256;
+/// How long the daemon has to answer a greeting.
+const GREETING: Duration = Duration::from_secs(10);
+/// Input is sent in pieces of this size, so a long paste is no one
+/// message too long to send.
+const INPUT_PART: usize = 1 << 20;
 
 /// How to start the daemon when none is running.
 #[derive(Clone, Debug)]
@@ -26,8 +37,14 @@ pub enum Event {
     /// An answer to a request made with [`Client::read`] or the like.
     Text { req: u32, text: String },
     Panes { req: u32, panes: Vec<PaneInfo> },
-    /// Another client started a pane.
-    Added { pane: PaneId, cols: u16, rows: u16, label: String },
+    /// Another client started a pane, or moved one here. `cwd` is the
+    /// directory it was started in, or empty.
+    Added { pane: PaneId, cols: u16, rows: u16, label: String, cwd: String },
+    /// Another client moved a whole tab here with [`Client::move_tab`]:
+    /// its panes, those that are still running, and the tab as that
+    /// client described it. An empty `tab` describes nothing: each pane
+    /// is then a tab of its own.
+    AddedTab { panes: Vec<PaneInfo>, tab: Vec<u8> },
     /// A pane became idle, busy or waiting.
     Status { pane: PaneId, status: beacon_vt::Status },
     /// An answer to [`Client::sessions`] or [`Client::rename_session`].
@@ -61,9 +78,16 @@ impl PaneHandle {
     }
 }
 
+/// Send input to a pane. False when the connection has ended.
+fn type_into(out: &async_mpsc::UnboundedSender<ClientMsg>, pane: PaneId, bytes: &[u8]) -> bool {
+    bytes.chunks(INPUT_PART).all(|part| out.send(ClientMsg::Input { pane, bytes: part.to_vec() }).is_ok())
+}
+
 impl io::Write for PaneHandle {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.out.send(ClientMsg::Input { pane: self.pane, bytes: bytes.to_vec() }).map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        if !type_into(&self.out, self.pane, bytes) {
+            return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+        }
         Ok(bytes.len())
     }
 
@@ -78,21 +102,56 @@ pub struct Client {
     /// Events that arrived while waiting for a particular answer.
     backlog: std::cell::RefCell<std::collections::VecDeque<Event>>,
     next_req: u32,
+    /// Whether this connection is a window: one that takes every event.
+    window: bool,
     /// What the daemon had when we connected.
     pub panes: Vec<PaneInfo>,
     pub layout: Vec<u8>,
+    /// The tabs moved to this window's session with [`Client::move_tab`]
+    /// while no window showed it, oldest first, each as it was given
+    /// there. They are not in `layout`, their panes are in `panes`, and
+    /// the daemon gives them this once only.
+    pub pending_tabs: Vec<Vec<u8>>,
     /// The session this connection shows as a window, or empty.
     pub session: String,
     /// Whether this connection had to start the daemon.
     pub started_daemon: bool,
 }
 
+/// What a connection begins with.
+struct Greeting {
+    panes: Vec<PaneInfo>,
+    layout: Vec<u8>,
+    pending_tabs: Vec<Vec<u8>>,
+    session: String,
+    started: bool,
+}
+
+/// Hand an event to the [`Client`]. With no room for it, wait until
+/// there is some, or with `spare` drop it. False once the Client is gone.
+async fn deliver(events: &mpsc::SyncSender<Event>, mut event: Event, spare: bool) -> bool {
+    let mut pause = Duration::from_millis(1);
+    loop {
+        match events.try_send(event) {
+            Ok(()) => return true,
+            Err(mpsc::TrySendError::Disconnected(_)) => return false,
+            Err(mpsc::TrySendError::Full(_)) if spare => return true,
+            Err(mpsc::TrySendError::Full(back)) => event = back,
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(Duration::from_millis(20));
+    }
+}
+
 async fn open(pipe: &str, launch: Option<&Launch>) -> io::Result<(os::ClientStream, bool)> {
     let mut started = false;
     let mut missing = 0;
+    let mut last = None;
     for _ in 0..200 {
         match os::connect(pipe).await {
             Ok(c) => return Ok((c, started)),
+            // What answers there is not ours to talk to, now or in a moment.
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Err(e),
             // A running daemon has no pipe to offer for a moment each time
             // it takes a connection, so one miss does not mean it is gone.
             Err(e) if e.kind() == io::ErrorKind::NotFound && !started => {
@@ -106,11 +165,17 @@ async fn open(pipe: &str, launch: Option<&Launch>) -> io::Result<(os::ClientStre
                     None => return Err(e),
                 }
             }
-            Err(_) => {} // not up yet, or every pipe instance is busy
+            // Not up yet, which says nothing; or every pipe instance is
+            // busy, or something is wrong that the caller should hear of.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => last = Some(e),
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    Err(io::Error::new(io::ErrorKind::TimedOut, "the session daemon did not come up"))
+    Err(match last {
+        Some(e) => io::Error::new(e.kind(), format!("the session daemon could not be reached: {e}")),
+        None => io::Error::new(io::ErrorKind::TimedOut, "the session daemon did not come up"),
+    })
 }
 
 impl Client {
@@ -126,10 +191,10 @@ impl Client {
     /// without a window, or [`crate::ATTACH_NEW`]. An empty `attach` is
     /// a client that is not a window, which sees every session's panes.
     pub fn connect_as(pipe: &str, launch: Option<Launch>, attach: &str, wake: Arc<dyn Fn() + Send + Sync>) -> io::Result<Client> {
-        let attach = attach.to_string();
+        let (attach, window) = (attach.to_string(), !attach.is_empty());
         let (out, mut outbox) = async_mpsc::unbounded_channel::<ClientMsg>();
-        let (event_tx, events) = mpsc::channel();
-        let (hello_tx, hello_rx) = mpsc::channel::<io::Result<(Vec<PaneInfo>, Vec<u8>, String, bool)>>();
+        let (event_tx, events) = mpsc::sync_channel(EVENTS_MAX);
+        let (hello_tx, hello_rx) = mpsc::channel::<io::Result<Greeting>>();
         let pipe = pipe.to_string();
         std::thread::spawn(move || {
             let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
@@ -137,27 +202,32 @@ impl Client {
                 let hello = async {
                     let (stream, started) = open(&pipe, launch.as_ref()).await?;
                     let (mut r, mut w) = tokio::io::split(stream);
-                    write_frame(&mut w, ClientMsg::Hello { version: VERSION, attach }.encode()).await?;
-                    // The daemon tells every client when a pane's status
-                    // changes or a pane ends, one it has yet to greet too.
-                    // The greeting lists the panes as they are after that.
-                    let greeting = loop {
-                        let (ty, payload) = read_frame(&mut r).await?;
-                        match ServerMsg::decode(ty, &payload)? {
-                            ServerMsg::Status { .. } | ServerMsg::Exited { .. } => continue,
-                            other => break other,
+                    // Something that took the connection and says nothing
+                    // is not waited for without end.
+                    let greeting = tokio::time::timeout(GREETING, async {
+                        write_frame(&mut w, ClientMsg::Hello { version: VERSION, attach }.encode()).await?;
+                        // The daemon tells every client when a pane's status
+                        // changes or a pane ends, one it has yet to greet too.
+                        // The greeting lists the panes as they are after that.
+                        loop {
+                            let (ty, payload) = read_frame(&mut r).await?;
+                            match ServerMsg::decode(ty, &payload)? {
+                                ServerMsg::Status { .. } | ServerMsg::Exited { .. } => continue,
+                                other => break io::Result::Ok(other),
+                            }
                         }
-                    };
+                    });
+                    let greeting = greeting.await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the session daemon did not answer the greeting"))??;
                     match greeting {
-                        ServerMsg::Hello { version, session, layout, panes } if version == VERSION => Ok((r, w, panes, layout, session, started)),
+                        ServerMsg::Hello { version, session, layout, pending_tabs, panes } if version == VERSION => Ok((r, w, Greeting { panes, layout, pending_tabs, session, started })),
                         ServerMsg::Hello { version, .. } => Err(io::Error::new(io::ErrorKind::Unsupported, format!("the running session daemon speaks version {version}, this program version {VERSION}; `beacon --end-sessions` ends it and its shells"))),
                         ServerMsg::Taken { session } => Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("session {session} is open in another window"))),
                         _ => Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected answer from the session daemon")),
                     }
                 };
                 let (mut r, mut w) = match hello.await {
-                    Ok((r, w, panes, layout, session, started)) => {
-                        let _ = hello_tx.send(Ok((panes, layout, session, started)));
+                    Ok((r, w, greeting)) => {
+                        let _ = hello_tx.send(Ok(greeting));
                         (r, w)
                     }
                     Err(e) => {
@@ -166,29 +236,42 @@ impl Client {
                     }
                 };
                 let reader = async {
-                    loop {
-                        let event = match read_frame(&mut r).await.and_then(|(ty, p)| ServerMsg::decode(ty, &p)) {
-                            Ok(ServerMsg::Spawned { req, pane }) => Event::Spawned { req, pane },
-                            Ok(ServerMsg::Error { req, message }) => Event::SpawnFailed { req, message },
-                            Ok(ServerMsg::Replay { pane, cols, rows, bytes }) => Event::Replay { pane, cols, rows, bytes },
-                            Ok(ServerMsg::Output { pane, bytes }) => Event::Output { pane, bytes },
-                            Ok(ServerMsg::Exited { pane }) => Event::Exited { pane },
-                            Ok(ServerMsg::Text { req, text }) => Event::Text { req, text },
-                            Ok(ServerMsg::Panes { req, panes }) => Event::Panes { req, panes },
-                            Ok(ServerMsg::Added { pane, cols, rows, label }) => Event::Added { pane, cols, rows, label },
-                            Ok(ServerMsg::Status { pane, status }) => Event::Status { pane, status },
-                            Ok(ServerMsg::Sessions { req, sessions }) => Event::Sessions { req, sessions },
-                            Ok(ServerMsg::Renamed { name }) => Event::Renamed { name },
-                            Ok(ServerMsg::Raise) => Event::Raise,
-                            Ok(ServerMsg::Calling { session, what }) => Event::Calling { session, what },
-                            Ok(ServerMsg::Hello { .. } | ServerMsg::Taken { .. }) => continue,
-                            Err(_) => {
-                                let _ = event_tx.send(Event::Disconnected);
-                                wake();
-                                break;
+                    // The starts of replays that come in more than one message.
+                    let mut parts: HashMap<PaneId, Vec<u8>> = HashMap::new();
+                    while let Ok(msg) = read_frame(&mut r).await.and_then(|(ty, p)| ServerMsg::decode(ty, &p)) {
+                        let event = match msg {
+                            ServerMsg::Spawned { req, pane } => Event::Spawned { req, pane },
+                            ServerMsg::Error { req, message } => Event::SpawnFailed { req, message },
+                            ServerMsg::ReplayPart { pane, bytes } => {
+                                parts.entry(pane).or_default().extend(bytes);
+                                continue;
                             }
+                            ServerMsg::Replay { pane, cols, rows, bytes } => {
+                                let mut all = parts.remove(&pane).unwrap_or_default();
+                                all.extend(bytes);
+                                Event::Replay { pane, cols, rows, bytes: all }
+                            }
+                            ServerMsg::Output { pane, bytes } => Event::Output { pane, bytes },
+                            ServerMsg::Exited { pane } => {
+                                parts.remove(&pane);
+                                Event::Exited { pane }
+                            }
+                            ServerMsg::Text { req, text } => Event::Text { req, text },
+                            ServerMsg::Panes { req, panes } => Event::Panes { req, panes },
+                            ServerMsg::Added { pane, cols, rows, label, cwd } => Event::Added { pane, cols, rows, label, cwd },
+                            ServerMsg::AddedTab { panes, tab } => Event::AddedTab { panes, tab },
+                            ServerMsg::Status { pane, status } => Event::Status { pane, status },
+                            ServerMsg::Sessions { req, sessions } => Event::Sessions { req, sessions },
+                            ServerMsg::Renamed { name } => Event::Renamed { name },
+                            ServerMsg::Raise => Event::Raise,
+                            ServerMsg::Calling { session, what } => Event::Calling { session, what },
+                            ServerMsg::Hello { .. } | ServerMsg::Taken { .. } => continue,
                         };
-                        if event_tx.send(event).is_err() {
+                        // A window takes its events as they come, and is waited
+                        // for. Another client may never look: news it did not
+                        // ask for is dropped when it has no room, an answer is not.
+                        let asked = matches!(event, Event::Spawned { .. } | Event::SpawnFailed { .. } | Event::Text { .. } | Event::Panes { .. } | Event::Sessions { .. });
+                        if !deliver(&event_tx, event, !window && !asked).await {
                             break; // the Client was dropped
                         }
                         wake();
@@ -196,7 +279,13 @@ impl Client {
                 };
                 let writer = async {
                     while let Some(msg) = outbox.recv().await {
-                        if write_frame(&mut w, msg.encode()).await.is_err() {
+                        let frame = msg.encode();
+                        // The daemon would refuse it, and end the connection.
+                        if frame.1.len() > MAX_FRAME {
+                            eprintln!("beacon: a message of {} bytes is too long for the session daemon; it was not sent", frame.1.len());
+                            continue;
+                        }
+                        if write_frame(&mut w, frame).await.is_err() {
                             break;
                         }
                     }
@@ -207,10 +296,14 @@ impl Client {
                     _ = reader => {}
                     _ = writer => {}
                 }
+                // Whichever it was, a Client still there is told.
+                if deliver(&event_tx, Event::Disconnected, false).await {
+                    wake();
+                }
             });
         });
-        let (panes, layout, session, started_daemon) = hello_rx.recv().map_err(|_| io::Error::other("the connection thread ended early"))??;
-        Ok(Client { out, events, backlog: Default::default(), next_req: 1, panes, layout, session, started_daemon })
+        let Greeting { panes, layout, pending_tabs, session, started } = hello_rx.recv().map_err(|_| io::Error::other("the connection thread ended early"))??;
+        Ok(Client { out, events, backlog: Default::default(), next_req: 1, window, panes, layout, pending_tabs, session, started_daemon: started })
     }
 
     fn send(&self, msg: ClientMsg) {
@@ -244,7 +337,15 @@ impl Client {
                 Ok(Event::Disconnected) | Err(mpsc::RecvTimeoutError::Disconnected) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "the session daemon went away")),
                 Ok(event) => match pick(event) {
                     Ok(result) => return result,
-                    Err(other) => self.backlog.borrow_mut().push_back(other),
+                    Err(other) => {
+                        let mut backlog = self.backlog.borrow_mut();
+                        // Only a window is sure to take what is kept for
+                        // later: for the rest the oldest news makes room.
+                        if !self.window && backlog.len() >= EVENTS_MAX {
+                            backlog.pop_front();
+                        }
+                        backlog.push_back(other);
+                    }
                 },
                 Err(mpsc::RecvTimeoutError::Timeout) => return Err(io::Error::new(io::ErrorKind::TimedOut, "the session daemon did not answer")),
             }
@@ -275,10 +376,18 @@ impl Client {
         })
     }
 
-    /// The text of a pane, scrollback included.
+    /// The text of a pane, scrollback included. Of more text than a
+    /// message holds (16 MiB), the end.
     pub fn read(&mut self, pane: PaneId) -> io::Result<String> {
+        self.read_tail(pane, 0)
+    }
+
+    /// The last `lines` lines of a pane's text, not counting the blank
+    /// lines after it; all of it for 0. The daemon cuts it, so asking
+    /// for little costs little.
+    pub fn read_tail(&mut self, pane: PaneId, lines: u32) -> io::Result<String> {
         let req = self.request();
-        self.send(ClientMsg::Read { req, pane });
+        self.send(ClientMsg::Read { req, pane, lines });
         self.answer(req, |event| match event {
             Event::Text { req: r, text } if r == req => Ok(Ok(text)),
             other => Err(other),
@@ -317,6 +426,18 @@ impl Client {
         self.send(ClientMsg::Move { pane, session: session.into() });
     }
 
+    /// Put the panes of one tab into the session `session`, made if
+    /// there is none by that name, all at once. This client hears no
+    /// more of them. `tab` is this client's own account of the tab (its
+    /// arrangement, name, colour), which the daemon passes on unread: a
+    /// window showing that session gets one [`Event::AddedTab`] with it;
+    /// with no window there, the next one to show it finds it in
+    /// [`Client::pending_tabs`]. Nothing happens for a name no session
+    /// may have, or for this window's own session.
+    pub fn move_tab(&self, panes: &[PaneId], session: &str, tab: &[u8]) {
+        self.send(ClientMsg::MoveTab { panes: panes.to_vec(), session: session.into(), tab: tab.to_vec() });
+    }
+
     /// Have every pane keep this many lines of history, from now on.
     pub fn set_scrollback(&self, lines: u32) {
         self.send(ClientMsg::Scrollback { lines });
@@ -341,7 +462,7 @@ impl Client {
     }
 
     pub fn input(&self, pane: PaneId, bytes: &[u8]) {
-        self.send(ClientMsg::Input { pane, bytes: bytes.to_vec() });
+        type_into(&self.out, pane, bytes);
     }
 
     pub fn resize(&self, pane: PaneId, cols: u16, rows: u16, cell_w: u16, cell_h: u16) {

@@ -155,13 +155,26 @@ impl Terminal {
         }
     }
 
-    /// The first character of the cell at a place in the viewport; a
-    /// space for an empty cell.
-    fn cell_char(&self, x: u16, y: u16) -> char {
-        let Some(at) = self.viewport_ref(x, y) else { return ' ' };
+    /// The first character of the cell at a place in the viewport, a
+    /// space for an empty cell, and whether it is two cells wide. None
+    /// for a cell that only keeps the place of a wide character beside
+    /// it: it holds no text of its own.
+    fn cell_char(&self, x: u16, y: u16) -> Option<(char, bool)> {
+        let Some(at) = self.viewport_ref(x, y) else { return Some((' ', false)) };
+        let (mut cell, mut wide): (sys::GhosttyCell, sys::GhosttyCellWide) = (0, sys::GHOSTTY_CELL_WIDE_NARROW);
+        // SAFETY: both are written as the types they are read as here.
+        unsafe {
+            if sys::ghostty_grid_ref_cell(&at, &mut cell) == sys::GHOSTTY_SUCCESS {
+                sys::ghostty_cell_get(cell, sys::GHOSTTY_CELL_DATA_WIDE, &mut wide as *mut _ as *mut c_void);
+            }
+        }
+        if wide == sys::GHOSTTY_CELL_WIDE_SPACER_TAIL || wide == sys::GHOSTTY_CELL_WIDE_SPACER_HEAD {
+            return None;
+        }
         let (mut buf, mut n) = ([0u32; 8], 0usize);
         unsafe { sys::ghostty_grid_ref_graphemes(&at, buf.as_mut_ptr(), buf.len(), &mut n) };
-        if n == 0 { ' ' } else { char::from_u32(buf[0]).filter(|c| !c.is_control()).unwrap_or(' ') }
+        let c = if n == 0 { ' ' } else { char::from_u32(buf[0]).filter(|c| !c.is_control()).unwrap_or(' ') };
+        Some((c, wide == sys::GHOSTTY_CELL_WIDE_WIDE))
     }
 
     /// Where the cell's link leads, for a link a program marked as one.
@@ -211,11 +224,20 @@ impl Terminal {
         while last + 1 < rows && self.row_wraps(last) {
             last += 1;
         }
-        let line: Vec<char> = (first..=last).flat_map(|row| (0..cols).map(move |col| (col, row))).map(|(col, row)| self.cell_char(col, row)).collect();
-        let at = (y - first) as usize * cols as usize + x as usize;
+        // Its characters, and for each the cell it is in and the last cell
+        // it covers: a wide one takes two cells, and the second has no
+        // character, so cells and characters do not count alike.
+        let (mut line, mut places) = (Vec::new(), Vec::new());
+        for (col, row) in (first..=last).flat_map(|row| (0..cols).map(move |col| (col, row))) {
+            if let Some((c, wide)) = self.cell_char(col, row) {
+                line.push(c);
+                places.push((col, row, if wide { (col + 1).min(cols - 1) } else { col }));
+            }
+        }
+        // The character at the cell, or the one whose second cell it is.
+        let at = places.iter().rposition(|&(col, row, _)| (row, col) <= (y, x))?;
         let (from, to) = address_around(&line, at)?;
-        let place = |i: usize| ((i % cols as usize) as u16, first + (i / cols as usize) as u16);
-        let (a, b) = (place(from), place(to - 1));
+        let (a, b) = ((places[from].0, places[from].1), (places[to - 1].2, places[to - 1].1));
         let spans = (a.1..=b.1).map(|row| Span { row, start: if row == a.1 { a.0 } else { 0 }, end: if row == b.1 { b.0 } else { cols - 1 } }).collect();
         Some(Link { uri: line[from..to].iter().collect(), spans })
     }
@@ -298,6 +320,20 @@ mod tests {
         let marked = term.link_at(4, 2, 20, 5).unwrap();
         assert_eq!((marked.uri.as_str(), marked.spans.as_slice()), ("https://hidden.example/", &[Span { row: 2, start: 0, end: 9 }][..]));
         assert_eq!(term.link_at(12, 2, 20, 5), None);
+    }
+
+    #[test]
+    fn a_link_goes_on_through_wide_characters() {
+        let mut term = Terminal::new(40, 3).unwrap();
+        term.write("a https://ja.wikipedia.org/wiki/東京 b".as_bytes());
+        // 30 narrow characters from column 2, then two of two cells each.
+        let whole = Link { uri: "https://ja.wikipedia.org/wiki/東京".into(), spans: vec![Span { row: 0, start: 2, end: 35 }] };
+        assert_eq!(term.link_at(5, 0, 40, 3).as_ref(), Some(&whole));
+        assert_eq!(term.link_at(32, 0, 40, 3).as_ref(), Some(&whole), "on a wide character");
+        assert_eq!(term.link_at(33, 0, 40, 3).as_ref(), Some(&whole), "and on its second cell");
+        assert_eq!(term.link_at(35, 0, 40, 3).as_ref(), Some(&whole), "to the last cell of the last");
+        assert_eq!(term.link_at(36, 0, 40, 3), None);
+        assert_eq!(term.link_at(37, 0, 40, 3), None, "the word after it");
     }
 
     #[test]

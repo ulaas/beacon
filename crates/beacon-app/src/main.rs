@@ -416,6 +416,35 @@ const SETTINGS_LEAST: (f64, f64) = (640.0, 420.0);
 /// How long to leave it before asking again for a frame that was not to be had.
 const FRAME_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// The effect files the settings name, and when each was last changed.
+type Effects = (Vec<PathBuf>, Vec<Option<SystemTime>>);
+
+/// The frame to draw a window's next picture into, if one is to be had.
+/// When none is, the window is asked to draw again: at once after its
+/// surface was set up anew, else at the time put in `retry`.
+fn next_frame(surface: &wgpu::Surface, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration, window: &Window, retry: &mut Option<Instant>) -> Option<wgpu::SurfaceTexture> {
+    match surface.get_current_texture() {
+        wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => Some(f),
+        wgpu::CurrentSurfaceTexture::Outdated => {
+            surface.configure(device, config);
+            window.request_redraw();
+            None
+        }
+        // No frame is to be had: the window is hidden or covered, or
+        // the wait for one ran out, which takes a second each time.
+        // Asking again at once would spend every second waiting and
+        // leave the window deaf to everything else, so ask again in
+        // a while.
+        other => {
+            if matches!(other, wgpu::CurrentSurfaceTexture::Lost) {
+                surface.configure(device, config);
+            }
+            *retry = Some(Instant::now() + FRAME_RETRY);
+            None
+        }
+    }
+}
+
 struct App {
     /// When to try again to draw, after a frame was not to be had.
     retry: Option<Instant>,
@@ -438,6 +467,14 @@ struct App {
     /// The config file as the settings dialog last wrote it, so the
     /// file watcher's report of that write is not taken for a new change.
     own_write: Option<String>,
+    /// The effects last compiled, as the settings named them and as
+    /// their files were then, and what was wrong with them if anything.
+    effects: Option<(Effects, Option<String>)>,
+    /// The problems the settings had when they were last read.
+    told: Vec<String>,
+    /// Keys held whose press went to the program in the terminal: the
+    /// release of any other key is not for it either.
+    held: Vec<PhysicalKey>,
     /// An update is in place: what to start once the window has closed.
     restart: Option<update::Next>,
 }
@@ -462,6 +499,12 @@ fn clipboard_text() -> Option<String> {
     arboard::Clipboard::new().and_then(|mut c| c.get_text()).ok().filter(|t| !t.is_empty())
 }
 
+/// The text a key press types, if it types any: control characters are
+/// keys to act on, not text.
+fn typed(event: &winit::event::KeyEvent) -> Option<&str> {
+    event.text.as_deref().filter(|t| t.chars().all(|c| !c.is_control()))
+}
+
 /// Translate a winit key event into libghostty's terms.
 fn key_input<'a>(event: &'a winit::event::KeyEvent, modifiers: ModifiersState) -> Option<KeyInput<'a>> {
     let PhysicalKey::Code(code) = event.physical_key else { return None };
@@ -471,22 +514,12 @@ fn key_input<'a>(event: &'a winit::event::KeyEvent, modifiers: ModifiersState) -
         (ElementState::Pressed, false) => KeyAction::Press,
     };
     // Control characters are the encoder's job, not text.
-    let text = event.text.as_deref().filter(|t| t.chars().all(|c| !c.is_control()));
+    let text = typed(event);
     let unshifted = match event.key_without_modifiers() {
         Key::Character(s) => s.chars().next().unwrap_or('\0'),
         _ => '\0',
     };
-    let mut m = 0;
-    for (on, bit) in [
-        (modifiers.shift_key(), mods::SHIFT),
-        (modifiers.control_key(), mods::CTRL),
-        (modifiers.alt_key(), mods::ALT),
-        (modifiers.super_key(), mods::SUPER),
-    ] {
-        if on {
-            m |= bit;
-        }
-    }
+    let mut m = mod_bits(modifiers);
     let mut consumed = 0;
     if let Some(t) = text {
         // AltGr arrives as Ctrl+Alt on Windows; when it produced text (for
@@ -554,9 +587,17 @@ impl App {
         };
         apply_flags(&mut config, &self.args);
         let (keymap, mut problems) = Keymap::new(&config.keys);
+        problems.extend(config.problems());
         self.keymap = keymap;
         if let Some(g) = &mut self.gfx {
-            problems.extend(load_shader(&config, &g.device, &mut g.renderer));
+            // Compiling the effects takes a while, and most changes to the
+            // settings are not to them: it is done when which they are
+            // changed, or one of their files did.
+            let effects = (config.shader_files().into_iter().cloned().collect(), config.shader_paths().iter().map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok()).collect());
+            if self.effects.as_ref().is_none_or(|(seen, _)| *seen != effects) {
+                self.effects = Some((effects, load_shader(&config, &g.device, &mut g.renderer)));
+            }
+            problems.extend(self.effects.as_ref().and_then(|(_, problem)| problem.clone()));
             g.shell.apply_config(&config, config.font != self.config.font);
             if g.config.alpha_mode != wgpu::CompositeAlphaMode::PreMultiplied {
                 g.shell.opacity = 1.0;
@@ -585,8 +626,11 @@ impl App {
         if problems.is_empty() && !quiet {
             self.report("Settings reloaded", false);
         }
-        for problem in problems {
-            self.report(&problem, true);
+        // A change made in the dialog says again only what it brought:
+        // the same mistake is not told once for every step of a slider.
+        let told = std::mem::replace(&mut self.told, problems.clone());
+        for problem in problems.iter().filter(|p| !quiet || !told.contains(*p)) {
+            self.report(problem, true);
         }
     }
 
@@ -683,35 +727,20 @@ impl App {
         g.shell.pump();
         let animating = g.shell.tick();
         watchdog::stage(watchdog::Stage::Frame);
-        let frame = match g.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-            wgpu::CurrentSurfaceTexture::Outdated => {
-                g.surface.configure(&g.device, &g.config);
-                g.window.request_redraw();
-                return;
-            }
-            // No frame is to be had: the window is hidden or covered, or
-            // the wait for one ran out, which takes a second each time.
-            // Asking again at once would spend every second waiting and
-            // leave the window deaf to everything else, so ask again in
-            // a while.
-            other => {
-                if matches!(other, wgpu::CurrentSurfaceTexture::Lost) {
-                    g.surface.configure(&g.device, &g.config);
-                }
-                self.retry = Some(Instant::now() + FRAME_RETRY);
-                return;
-            }
-        };
+        let Some(frame) = next_frame(&g.surface, &g.device, &g.config, &g.window, &mut self.retry) else { return };
         watchdog::stage(watchdog::Stage::Drawing);
         let view = frame.texture.create_view(&Default::default());
         g.shell.render(&g.device, &g.queue, &mut g.renderer, &view, g.size, self.started.elapsed().as_secs_f32());
         caption::update(&g.caption, g.shell.caption(border_width(&g.window)));
+        // An input method shows what it offers by the cursor or the field.
+        if let Some(r) = g.shell.take_ime_area() {
+            g.window.set_ime_cursor_area(winit::dpi::PhysicalPosition::new(r.x, r.y), winit::dpi::PhysicalSize::new(r.w, r.h));
+        }
         watchdog::stage(watchdog::Stage::Showing);
         g.window.pre_present_notify();
         g.queue.present(frame);
         watchdog::stage(watchdog::Stage::Events);
-        if g.shell.shader_on || animating {
+        if g.shell.shader_on || animating || g.shell.take_again() {
             g.window.request_redraw(); // the effect animates, or a drag is autoscrolling
         }
     }
@@ -1085,8 +1114,11 @@ impl ApplicationHandler<()> for App {
     fn user_event(&mut self, el: &ActiveEventLoop, _: ()) {
         if self.reload.swap(false, Ordering::Relaxed) {
             // A change the settings dialog wrote itself is already applied.
-            let ours = self.own_write.take().is_some_and(|text| self.config_path().and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|now| now == text));
-            if !ours {
+            // It stays known as the dialog's until the file says something
+            // else: one write can be noticed more than once.
+            let now = self.config_path().and_then(|p| std::fs::read_to_string(p).ok());
+            if now.is_none() || now != self.own_write {
+                self.own_write = None;
                 self.reload_config(false);
             }
         }
@@ -1124,10 +1156,17 @@ impl ApplicationHandler<()> for App {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        if self.gfx.as_ref().is_some_and(|g| g.settings.as_ref().is_some_and(|w| w.window.id() == id)) {
+        let Some(g) = &mut self.gfx else { return };
+        if g.settings.as_ref().is_some_and(|w| w.window.id() == id) {
             self.settings_event(event);
-        } else {
+        } else if g.window.id() == id {
+            // What is done to the window may move its tabs and panes.
+            if !matches!(event, WindowEvent::RedrawRequested) {
+                g.shell.touched();
+            }
             self.terminal_event(el, event);
+        } else {
+            return; // late word from a window that has closed
         }
         self.sync_settings(el);
     }
@@ -1157,6 +1196,9 @@ impl App {
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 g.shell.set_scale(scale_factor as f32);
                 g.window.request_redraw();
+                if let Some(w) = &g.settings {
+                    w.window.request_redraw();
+                }
             }
             WindowEvent::Resized(size) => {
                 if size.width == 0 || size.height == 0 {
@@ -1234,6 +1276,14 @@ impl App {
                     g.window.request_redraw();
                     return;
                 }
+                // A middle click on a tab closes it.
+                if state == ElementState::Pressed
+                    && button == beacon_vt::MouseButton::Middle
+                    && let Some(index) = g.shell.tab_at_pointer()
+                {
+                    self.perform(el, Action::CloseTab(index));
+                    return;
+                }
                 let action = if state == ElementState::Pressed { beacon_vt::MouseAction::Press } else { beacon_vt::MouseAction::Release };
                 let consumed = g.shell.mouse(action, Some(button), mod_bits(self.modifiers));
                 // Right click: copy the selection, or paste when there is none.
@@ -1265,11 +1315,17 @@ impl App {
                 if !focused {
                     g.shell.tab_drag = None;
                     g.shell.close_tab_menu();
+                    g.shell.release_buttons();
+                    self.held.clear(); // their releases go to another window
                 }
                 g.window.request_redraw();
             }
             WindowEvent::Ime(Ime::Preedit(text, _)) => {
                 g.shell.preedit(&text);
+                g.window.request_redraw();
+            }
+            WindowEvent::Ime(Ime::Disabled) => {
+                g.shell.preedit("");
                 g.window.request_redraw();
             }
             WindowEvent::KeyboardInput { event, .. } => {
@@ -1317,7 +1373,7 @@ impl App {
                         action = g.shell.palette_key(key);
                     } else if event.logical_key == Key::Named(NamedKey::F2) {
                         action = g.shell.palette_rename();
-                    } else if let Some(text) = event.text.as_deref().filter(|t| t.chars().all(|c| !c.is_control())) {
+                    } else if let Some(text) = typed(&event) {
                         g.shell.text(text);
                     }
                     g.window.request_redraw();
@@ -1354,7 +1410,7 @@ impl App {
                         }
                     } else if let Some(key) = edit_key(&event.logical_key) {
                         g.shell.find_key(key, self.modifiers.shift_key());
-                    } else if let Some(text) = event.text.as_deref().filter(|t| t.chars().all(|c| !c.is_control())) {
+                    } else if let Some(text) = typed(&event) {
                         g.shell.text(text);
                     }
                     g.window.request_redraw();
@@ -1363,6 +1419,17 @@ impl App {
                 if let Some(action) = bound {
                     self.perform(el, action);
                     return;
+                }
+                // The release of a key is the program's only when its press
+                // was: not that of a shortcut, nor of a key the palette or
+                // the dialog took, which would be a release out of nowhere.
+                match event.state {
+                    ElementState::Pressed if !self.held.contains(&event.physical_key) => self.held.push(event.physical_key),
+                    ElementState::Pressed => {}
+                    ElementState::Released => match self.held.iter().position(|key| *key == event.physical_key) {
+                        Some(at) => drop(self.held.swap_remove(at)),
+                        None => return,
+                    },
                 }
                 if let Some(input) = key_input(&event, self.modifiers)
                     && let Some(session) = g.shell.active_session()
@@ -1409,27 +1476,20 @@ impl App {
     fn draw_settings(&mut self) {
         let Some(g) = &mut self.gfx else { return };
         let Some(w) = &g.settings else { return };
-        let frame = match w.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-            wgpu::CurrentSurfaceTexture::Outdated => {
-                w.surface.configure(&g.device, &w.config);
-                w.window.request_redraw();
-                return;
-            }
-            // As in `draw`: no frame now, so ask again in a while.
-            other => {
-                if matches!(other, wgpu::CurrentSurfaceTexture::Lost) {
-                    w.surface.configure(&g.device, &w.config);
-                }
-                self.retry = Some(Instant::now() + FRAME_RETRY);
-                return;
-            }
-        };
+        let Some(frame) = next_frame(&w.surface, &g.device, &w.config, &w.window, &mut self.retry) else { return };
         let view = frame.texture.create_view(&Default::default());
+        // The dialog is as large as the screen its own window is on asks.
+        g.shell.settings_scale = w.window.scale_factor() as f32;
         g.shell.render_settings(&g.device, &g.queue, &mut g.renderer, &view, w.size);
         caption::update(&w.caption, g.shell.settings_caption(border_width(&w.window)));
+        if let Some(r) = g.shell.settings_ime_area() {
+            w.window.set_ime_cursor_area(winit::dpi::PhysicalPosition::new(r.x, r.y), winit::dpi::PhysicalSize::new(r.w, r.h));
+        }
         w.window.pre_present_notify();
         g.queue.present(frame);
+        if g.shell.take_again() {
+            w.window.request_redraw();
+        }
     }
 
     /// An event of the settings window. The dialog has the keyboard and
@@ -1492,7 +1552,14 @@ impl App {
                 MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
             }),
             WindowEvent::Focused(false) => g.shell.settings_release(),
-            WindowEvent::Ime(Ime::Commit(text)) => edits = g.shell.settings_key(None, Default::default(), None, Some(&text)),
+            WindowEvent::Ime(Ime::Commit(text)) => {
+                g.shell.settings_preedit("");
+                edits = g.shell.settings_key(None, Default::default(), None, Some(&text));
+            }
+            WindowEvent::Ime(Ime::Preedit(text, _)) => g.shell.settings_preedit(&text),
+            WindowEvent::Ime(Ime::Disabled) => g.shell.settings_preedit(""),
+            // The window went to a screen of another scale: draw for it.
+            WindowEvent::ScaleFactorChanged { .. } => {}
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state != ElementState::Pressed {
                     return;
@@ -1636,6 +1703,17 @@ fn explicit_config(args: &[String]) -> Option<PathBuf> {
     })
 }
 
+/// The settings file for `beacon agent` and the like: the one named, or
+/// that of the window in whose shell this was started, so that they go
+/// by the shell and the agent command of that window.
+fn inherited_config(args: &[String]) -> Option<PathBuf> {
+    explicit_config(args).or_else(|| std::env::var_os(CONFIG_ENV).filter(|file| !file.is_empty()).map(PathBuf::from))
+}
+
+/// Where a window started with settings of its own says which, to what
+/// runs in its shells.
+const CONFIG_ENV: &str = "BEACON_CONFIG";
+
 /// Settings given on the command line win over the file, also on reload.
 fn apply_flags(config: &mut Config, args: &[String]) {
     let get = |name: &str| flag(args, name);
@@ -1653,11 +1731,11 @@ fn apply_flags(config: &mut Config, args: &[String]) {
         over("window.status-bar", "--no-status-bar");
         config.window.status_bar = false;
     }
-    if let Some(v) = get("--opacity").and_then(|s| s.parse().ok()) {
+    if let Some(v) = get("--opacity").and_then(|s| s.parse().ok()).filter(|v: &f32| v.is_finite()) {
         over("window.opacity", "--opacity");
         config.window.opacity = v;
     }
-    if let Some(v) = get("--tab-opacity").and_then(|s| s.parse().ok()) {
+    if let Some(v) = get("--tab-opacity").and_then(|s| s.parse().ok()).filter(|v: &f32| v.is_finite()) {
         over("window.tab-opacity", "--tab-opacity");
         config.window.tab_opacity = v;
     }
@@ -1771,17 +1849,17 @@ fn main() {
     // by a window when needed; it ends when nothing is left to serve.
     // Scripting: `beacon ctl <command>` talks to the session daemon.
     if args.first().is_some_and(|a| a == "ctl") {
-        let shell = Config::read(None).map(|c| c.shell).unwrap_or_else(|_| Config::default().shell);
+        let shell = Config::read(inherited_config(&args).as_deref()).map(|c| c.shell).unwrap_or_else(|_| Config::default().shell);
         std::process::exit(ctl::run(&args[1..], &shell));
     }
     // Start an agent in its own worktree, in a pane of the session daemon.
     if args.first().is_some_and(|a| a == "agent") {
-        let config = Config::read(None).unwrap_or_default();
+        let config = Config::read(inherited_config(&args).as_deref()).unwrap_or_default();
         std::process::exit(agent::run(&args[1..], &config));
     }
     // For agents: the same operations as tools, over standard input and output.
     if args.first().is_some_and(|a| a == "mcp") {
-        let config = Config::read(None).unwrap_or_default();
+        let config = Config::read(inherited_config(&args).as_deref()).unwrap_or_default();
         std::process::exit(mcp::run(&args[1..], &config.shell, &config.agent.command));
     }
     // End every shell the session daemon holds; the daemon then ends too.
@@ -1829,7 +1907,12 @@ fn main() {
         }
         return;
     }
-    let get = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    let get = |name: &str| flag(&args, name);
+    // Before any thread is started: what runs in this window's shells
+    // finds the settings the window was given.
+    if let Some(file) = explicit_config(&args) {
+        unsafe { std::env::set_var(CONFIG_ENV, std::fs::canonicalize(&file).unwrap_or(file)) };
+    }
     let pair = |s: String, sep: char| s.split_once(sep).map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()));
     if args.iter().any(|a| a == "--config-path") {
         match Config::default_path() {
@@ -1847,6 +1930,9 @@ fn main() {
     apply_flags(&mut config, &args);
     let (keymap, key_problems) = Keymap::new(&config.keys);
     problems.extend(key_problems);
+    // An update that was started and did not go through says so now.
+    problems.extend(update::take_failure());
+    problems.extend(config.problems());
     let backend = get("--backend").map(|s| match s.as_str() {
         "vulkan" => wgpu::Backends::VULKAN,
         "dx12" => wgpu::Backends::DX12,
@@ -1906,7 +1992,7 @@ fn main() {
             }
         });
     }
-    let mut app = App { retry: None, own_write: None, args: args.clone(), watched, reload, problems, proxy: event_loop.create_proxy(), config, keymap, backend, position: get("--pos").and_then(|s| s.split_once(',').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap()))), gfx: None, modifiers: ModifiersState::empty(), last_title_click: None, started: Instant::now(), restart: None };
+    let mut app = App { retry: None, own_write: None, effects: None, told: problems.clone(), held: Vec::new(), args: args.clone(), watched, reload, problems, proxy: event_loop.create_proxy(), config, keymap, backend, position: get("--pos").and_then(|s| s.split_once(',').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap()))), gfx: None, modifiers: ModifiersState::empty(), last_title_click: None, started: Instant::now(), restart: None };
     watchdog::start();
     event_loop.run_app(&mut app).unwrap();
     // After an update, the new version takes over once this one has let

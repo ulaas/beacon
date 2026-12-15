@@ -8,7 +8,10 @@
 //! * **A download is used only when its SHA-256 matches** the release's
 //!   checksum list (`SHA256SUMS-<system>.txt`) and the digest GitHub
 //!   gives for the file: every one of the two that exists must agree,
-//!   and at least one must exist.
+//!   and at least one must exist. An archive is checked and unpacked in
+//!   memory; the Windows installer, which has to be a file, goes into a
+//!   new folder of its own in the user's profile and is checked again,
+//!   and held open, by the helper that runs it.
 //! * **How it is put in place** depends on how this copy was installed
 //!   ([`Install`]): a copy in a folder of the user's own (the Windows zip,
 //!   the Linux tarball or `cargo xtask install`, the macOS app) has its
@@ -37,6 +40,9 @@ const MAX_ASSET: u64 = 512 << 20;
 const STAMP: &str = "update-check";
 /// File the Windows installer puts beside beacon.exe, saying it did.
 pub const MSI_MARK: &str = "installed-by-msi";
+/// File that says why the last update did not go through, for the next
+/// start to show: the helper that runs the installer has no window.
+const FAILED: &str = "update-failed";
 
 // ------------------------------------------------------------- versions
 
@@ -318,9 +324,26 @@ pub fn expected(listed: Option<String>, github: Option<String>) -> Result<String
     }
 }
 
-/// Download the file this copy needs into `dir`, check it, and return
-/// where it is.
-fn download(release: &Release, kind: &Install, dir: &Path) -> Result<PathBuf, String> {
+fn hex(hash: &[u8]) -> String {
+    hash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The SHA-256 of everything left to read of `from`.
+fn sha256_of(from: &mut impl std::io::Read) -> std::io::Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0; 1 << 16];
+    loop {
+        match from.read(&mut buf)? {
+            0 => return Ok(hex(&hasher.finalize())),
+            n => hasher.update(&buf[..n]),
+        }
+    }
+}
+
+/// Download the file this copy needs into `out` and check it; returns
+/// its SHA-256. The hash is of the bytes as they arrive, so what `out`
+/// was given is what was checked: use it only when this says Ok.
+fn download(release: &Release, kind: &Install, out: &mut dyn std::io::Write) -> Result<String, String> {
     let (name, list) = asset_names(kind, &release.version).ok_or("this copy cannot be updated by Beacon")?;
     let asset = release.assets.iter().find(|a| a.name == name).ok_or_else(|| format!("the release has no {name}"))?;
     if asset.size > MAX_ASSET {
@@ -333,11 +356,8 @@ fn download(release: &Release, kind: &Install, dir: &Path) -> Result<PathBuf, St
     };
     let want = expected(listed, asset.sha256.clone())?;
 
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let path = dir.join(&name);
     let mut answer = agent.get(&asset.url).call().map_err(|e| describe(&e))?;
     let mut reader = answer.body_mut().with_config().limit(MAX_ASSET).reader();
-    let mut file = std::fs::File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0; 1 << 16];
     loop {
@@ -346,15 +366,66 @@ fn download(release: &Release, kind: &Install, dir: &Path) -> Result<PathBuf, St
             break;
         }
         hasher.update(&buf[..n]);
-        std::io::Write::write_all(&mut file, &buf[..n]).map_err(|e| e.to_string())?;
+        out.write_all(&buf[..n]).map_err(|e| format!("could not keep the download: {e}"))?;
     }
-    drop(file);
-    let got: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    out.flush().map_err(|e| format!("could not keep the download: {e}"))?;
+    let got = hex(&hasher.finalize());
     if got != want {
-        let _ = std::fs::remove_file(&path);
         return Err(format!("{name} is not the file the release lists (its SHA-256 differs): not installing it"));
     }
-    Ok(path)
+    Ok(got)
+}
+
+/// The archive this copy needs, downloaded and checked. It is kept in
+/// memory and unpacked from there, so that no file anyone else could
+/// change stands between the check and the use.
+fn download_archive(release: &Release, kind: &Install) -> Result<Vec<u8>, String> {
+    let mut archive = Vec::new();
+    download(release, kind, &mut archive)?;
+    Ok(archive)
+}
+
+/// Beacon's own folder for things that are this user's on this computer.
+fn state_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        Some(PathBuf::from(std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?).join("Beacon"))
+    } else {
+        crate::config::Config::default_path()?.parent().map(Path::to_path_buf)
+    }
+}
+
+/// Where the Windows installer is downloaded to, each in a folder of its
+/// own: inside the user's profile, which other users cannot write to.
+fn downloads() -> PathBuf {
+    state_dir().map_or_else(std::env::temp_dir, |dir| dir.join("updates"))
+}
+
+/// How the names of those folders begin.
+const PRIVATE: &str = ".beacon-update-";
+
+/// Make a new folder in `base` that nobody else has had a hand in: its
+/// name cannot be guessed, making it fails if anything is there already
+/// (a link included), and on Unix only this user can get into it.
+fn private_dir(base: &Path) -> Result<PathBuf, String> {
+    use std::hash::{BuildHasher, Hasher};
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut maker = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        maker.mode(0o700);
+    }
+    let mut last = None;
+    for _ in 0..8 {
+        // The standard library seeds each of these from the system's random numbers.
+        let salt = std::collections::hash_map::RandomState::new().build_hasher().finish();
+        let dir = base.join(format!("{PRIVATE}{}-{salt:016x}", std::process::id()));
+        match maker.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(format!("could not make a folder for the update in {}: {}", base.display(), last.map(|e| e.to_string()).unwrap_or_default()))
 }
 
 // ------------------------------------------------------------- installing
@@ -375,61 +446,73 @@ pub fn install(release: &Release, kind: &Install) -> Result<Next, String> {
         Install::Elsewhere(how) => Err(how.clone()),
         Install::LinuxFolder(exe) => {
             let dir = exe.parent().ok_or("no folder")?;
-            let file = download(release, kind, &std::env::temp_dir().join("beacon-update"))?;
-            let bytes = from_tarball(&file, |path| path.ends_with("bin/beacon"))?;
-            let _ = std::fs::remove_file(&file);
+            let archive = download_archive(release, kind)?;
+            let bytes = from_tarball(&archive[..], |path| path.ends_with("bin/beacon"))?;
             swap_file(exe, dir, &bytes)?;
             Ok(Next::Restart(exe.clone()))
         }
         Install::WindowsFolder(exe) => {
             let dir = exe.parent().ok_or("no folder")?;
-            let file = download(release, kind, &std::env::temp_dir().join("beacon-update"))?;
-            let bytes = from_zip(&file, "beacon.exe")?;
-            let _ = std::fs::remove_file(&file);
+            let archive = download_archive(release, kind)?;
+            let bytes = from_zip(std::io::Cursor::new(&archive), "beacon.exe")?;
             swap_file(exe, dir, &bytes)?;
             Ok(Next::Restart(exe.clone()))
         }
         Install::MacApp(app) => {
-            let file = download(release, kind, &std::env::temp_dir().join("beacon-update"))?;
+            let archive = download_archive(release, kind)?;
             let parent = app.parent().ok_or("no folder")?;
-            let unpacked = parent.join(format!(".beacon-update-{}", std::process::id()));
+            // Beside the app, so that putting it in place is a rename.
+            // Others may be able to write to that folder (/Applications).
+            let unpacked = private_dir(parent)?;
+            let placed = (|| {
+                unpack_tarball(&archive[..], &unpacked)?;
+                let fresh = unpacked.join("Beacon.app");
+                if !fresh.join("Contents/MacOS/beacon").is_file() {
+                    return Err("the release's archive holds no Beacon.app".to_string());
+                }
+                let old = unpacked.join("Beacon-old.app");
+                std::fs::rename(app, &old).map_err(|e| format!("could not move the old Beacon.app aside: {e}"))?;
+                if let Err(e) = std::fs::rename(&fresh, app) {
+                    let _ = std::fs::rename(&old, app);
+                    return Err(format!("could not put the new Beacon.app in place: {e}"));
+                }
+                Ok(())
+            })();
+            // With the old app in it, when all went well.
             let _ = std::fs::remove_dir_all(&unpacked);
-            unpack_tarball(&file, &unpacked)?;
-            let _ = std::fs::remove_file(&file);
-            let fresh = unpacked.join("Beacon.app");
-            if !fresh.join("Contents/MacOS/beacon").is_file() {
-                let _ = std::fs::remove_dir_all(&unpacked);
-                return Err("the release's archive holds no Beacon.app".into());
-            }
-            let old = parent.join(format!(".Beacon-old-{}.app", std::process::id()));
-            std::fs::rename(app, &old).map_err(|e| format!("could not move the old Beacon.app aside: {e}"))?;
-            if let Err(e) = std::fs::rename(&fresh, app) {
-                let _ = std::fs::rename(&old, app);
-                let _ = std::fs::remove_dir_all(&unpacked);
-                return Err(format!("could not put the new Beacon.app in place: {e}"));
-            }
-            let _ = std::fs::remove_dir_all(&old);
-            let _ = std::fs::remove_dir_all(&unpacked);
+            placed?;
             Ok(Next::Restart(app.join("Contents/MacOS/beacon")))
         }
         Install::WindowsInstaller(exe) => {
-            let dir = std::env::temp_dir().join("beacon-update");
-            let msi = download(release, kind, &dir)?;
-            // The helper is a copy of this program outside the install
-            // folder, so the installer can replace beacon.exe.
-            let helper = dir.join("beacon-update-helper.exe");
-            std::fs::copy(exe, &helper).map_err(|e| format!("could not make the update helper: {e}"))?;
-            let mut command = std::process::Command::new(helper);
-            command.arg("--finish-update").arg(&msi).arg("--wait-pid").arg(std::process::id().to_string()).arg("--then").arg(exe);
-            Ok(Next::Helper(command))
+            let (name, _) = asset_names(kind, &release.version).ok_or("this copy cannot be updated by Beacon")?;
+            let base = downloads();
+            std::fs::create_dir_all(&base).map_err(|e| format!("{}: {e}", base.display()))?;
+            let dir = private_dir(&base)?;
+            let made = (|| {
+                let msi = dir.join(&name);
+                let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&msi).map_err(|e| format!("{}: {e}", msi.display()))?;
+                let sum = download(release, kind, &mut file)?;
+                drop(file);
+                // The helper is a copy of this program outside the install
+                // folder, so the installer can replace beacon.exe. It checks
+                // the file again, and holds it, before it runs it.
+                let helper = dir.join("beacon-update-helper.exe");
+                std::fs::copy(exe, &helper).map_err(|e| format!("could not make the update helper: {e}"))?;
+                let mut command = std::process::Command::new(helper);
+                command.arg("--finish-update").arg(&msi).arg("--sha256").arg(sum).arg("--wait-pid").arg(std::process::id().to_string()).arg("--then").arg(exe);
+                Ok(Next::Helper(command))
+            })();
+            if made.is_err() {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+            made
         }
     }
 }
 
 /// The contents of the first file in a .tar.gz whose path `wanted` takes.
-fn from_tarball(file: &Path, wanted: impl Fn(&Path) -> bool) -> Result<Vec<u8>, String> {
-    let open = std::fs::File::open(file).map_err(|e| e.to_string())?;
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(open));
+fn from_tarball(file: impl std::io::Read, wanted: impl Fn(&Path) -> bool) -> Result<Vec<u8>, String> {
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
     for entry in archive.entries().map_err(|e| e.to_string())? {
         let mut entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path().map_err(|e| e.to_string())?.into_owned();
@@ -443,9 +526,8 @@ fn from_tarball(file: &Path, wanted: impl Fn(&Path) -> bool) -> Result<Vec<u8>, 
 }
 
 /// Unpack a .tar.gz into `dir`, refusing paths that leave it.
-fn unpack_tarball(file: &Path, dir: &Path) -> Result<(), String> {
-    let open = std::fs::File::open(file).map_err(|e| e.to_string())?;
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(open));
+fn unpack_tarball(file: impl std::io::Read, dir: &Path) -> Result<(), String> {
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
     archive.set_preserve_permissions(true);
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     for entry in archive.entries().map_err(|e| e.to_string())? {
@@ -459,9 +541,8 @@ fn unpack_tarball(file: &Path, dir: &Path) -> Result<(), String> {
 }
 
 /// The contents of the file called `name` in a zip, in whatever folder.
-fn from_zip(file: &Path, name: &str) -> Result<Vec<u8>, String> {
-    let open = std::fs::File::open(file).map_err(|e| e.to_string())?;
-    let mut archive = zip::ZipArchive::new(open).map_err(|e| e.to_string())?;
+fn from_zip(file: impl std::io::Read + std::io::Seek, name: &str) -> Result<Vec<u8>, String> {
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
         if entry.is_file() && entry.name().is_ok_and(|n| n.rsplit('/').next() == Some(name)) {
@@ -486,7 +567,10 @@ fn swap_file(exe: &Path, dir: &Path, bytes: &[u8]) -> Result<(), String> {
         std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
     }
     if cfg!(windows) {
-        let old = dir.join(format!("{name}.old"));
+        // A name of this update's own: another window or the session
+        // daemon may still run what an earlier update moved aside, and
+        // that one cannot be removed or written over.
+        let old = dir.join(format!("{name}.old-{}", std::process::id()));
         let _ = std::fs::remove_file(&old);
         std::fs::rename(exe, &old).map_err(|e| format!("could not move the running version aside: {e}"))?;
         if let Err(e) = std::fs::rename(&fresh, exe) {
@@ -503,49 +587,154 @@ fn swap_file(exe: &Path, dir: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Remove what an earlier update left beside `exe`: the version it
-/// replaced, which was still running then.
+/// Remove what earlier updates left behind: beside `exe` the versions
+/// they replaced (`beacon.exe.old`, and `beacon.exe.old-<number>` for
+/// each), as far as they have stopped running, and installers that were
+/// downloaded a day or more ago.
 pub fn tidy(exe: &Path) {
     if let (Some(dir), Some(name)) = (exe.parent(), exe.file_name()) {
-        let _ = std::fs::remove_file(dir.join(format!("{}.old", name.to_string_lossy())));
+        let old = format!("{}.old", name.to_string_lossy());
+        let _ = std::fs::remove_file(dir.join(&old));
+        // Only Windows moves the running program aside.
+        if cfg!(windows) {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let numbered = |rest: &str| rest.strip_prefix('-').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+                if entry.file_name().to_string_lossy().strip_prefix(&old).is_some_and(numbered) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
     }
-}
-
-/// `beacon --finish-update <msi> --wait-pid <pid> --then <exe>`: wait for
-/// the window that asked to close, run the installer with a progress bar
-/// and nothing to answer, and start the new Beacon.
-pub fn finish(args: &[String]) -> i32 {
-    let get = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
-    let (Some(msi), Some(then)) = (get("--finish-update"), get("--then")) else { return 2 };
-    if let Some(pid) = get("--wait-pid").and_then(|p| p.parse::<u32>().ok()) {
-        wait_for(pid);
-    }
-    let status = std::process::Command::new("msiexec").args(["/i", &msi, "/passive", "/norestart"]).status();
-    let _ = std::fs::remove_file(&msi);
-    let _ = std::process::Command::new(then).spawn();
-    match status {
-        Ok(s) if s.success() => 0,
-        _ => 1,
-    }
-}
-
-/// Wait up to a minute for the process `pid` to end.
-#[cfg(windows)]
-fn wait_for(pid: u32) {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
-    // SAFETY: the handle is checked before use and closed after.
-    unsafe {
-        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
-        if !handle.is_null() {
-            WaitForSingleObject(handle, 60_000);
-            CloseHandle(handle);
+    if cfg!(windows) {
+        // Only folders made for a download, and not a fresh one: its
+        // helper may be about to run.
+        let stale = |entry: &std::fs::DirEntry| entry.file_name().to_string_lossy().starts_with(PRIVATE) && entry.metadata().and_then(|m| m.modified()).ok().and_then(|at| at.elapsed().ok()).is_some_and(|age| age >= DAY);
+        for entry in std::fs::read_dir(downloads()).into_iter().flatten().flatten().filter(stale) {
+            let _ = std::fs::remove_dir_all(entry.path());
         }
     }
 }
 
+fn leave_failure_in(dir: &Path, text: &str) {
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(dir.join(FAILED), text);
+}
+
+fn take_failure_in(dir: &Path) -> Option<String> {
+    let path = dir.join(FAILED);
+    let mut text = String::new();
+    let read = std::fs::File::open(&path).and_then(|file| file.take(4096).read_to_string(&mut text));
+    let _ = std::fs::remove_file(&path);
+    read.ok()?;
+    let text: String = text.trim().chars().filter(|c| !c.is_control()).collect();
+    (!text.is_empty()).then_some(text)
+}
+
+/// What the last update left to say, if it did not go through: a whole
+/// sentence for the user, such as "Beacon was not updated: the Windows
+/// installer ended with code 1603." Said once: asking forgets it.
+pub fn take_failure() -> Option<String> {
+    take_failure_in(&state_dir()?)
+}
+
+/// `beacon --finish-update <msi> --sha256 <hex> --wait-pid <pid> --then
+/// <exe>`: wait for the window that asked to close, end the session
+/// daemon (the installer cannot replace a program that runs), run the
+/// installer with a progress bar and nothing to answer, and start Beacon
+/// again. What goes wrong is left for that Beacon to say: see
+/// [`take_failure`].
+pub fn finish(args: &[String]) -> i32 {
+    let get = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
+    let (Some(msi), Some(then)) = (get("--finish-update"), get("--then")) else { return 2 };
+    let failed = |why: &str| {
+        if let Some(dir) = state_dir() {
+            leave_failure_in(&dir, why);
+        }
+    };
+    if let Some(pid) = get("--wait-pid").and_then(|p| p.parse::<u32>().ok())
+        && !wait_for(pid)
+    {
+        // The old Beacon still runs: nothing is installed under it, and
+        // no second one is started beside it.
+        let _ = std::fs::remove_file(&msi);
+        failed("Beacon was not updated: its window did not close within a minute, so the installer was not run.");
+        return 1;
+    }
+    let done = run_installer(Path::new(&msi), get("--sha256").as_deref());
+    let _ = std::fs::remove_file(&msi);
+    if let Err(why) = &done {
+        failed(why);
+    }
+    let _ = std::process::Command::new(then).spawn();
+    if done.is_ok() { 0 } else { 1 }
+}
+
+/// The Windows installer program, by its full path: a bare name would be
+/// looked for beside the helper first.
+#[cfg(windows)]
+fn msiexec() -> PathBuf {
+    let there = |root: &PathBuf| root.is_absolute() && root.join("System32").join("msiexec.exe").is_file();
+    let root = ["SystemRoot", "windir"].iter().filter_map(std::env::var_os).map(PathBuf::from).find(there).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join("msiexec.exe")
+}
+
+/// Check the installer once more, end the session daemon and run the
+/// installer. An error is what to tell the user.
+#[cfg(windows)]
+fn run_installer(msi: &Path, sum: Option<&str>) -> Result<(), String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // Held open for reading only until the installer is done: nobody can
+    // write to it, replace it or remove it between this check and its use.
+    const FILE_SHARE_READ: u32 = 1;
+    let mut held = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(msi).map_err(|e| format!("Beacon was not updated: the downloaded installer could not be opened ({e})."))?;
+    if sum.is_none() || sha256_of(&mut held).ok().as_deref() != sum {
+        return Err("Beacon was not updated: the downloaded installer is not the file that was checked, so it was not run.".into());
+    }
+    // Only now, with a good installer in hand, do the shells kept running end.
+    let pipe = beacon_mux::default_pipe();
+    if beacon_mux::listening(&pipe)
+        && let Err(e) = beacon_mux::end_daemon(&pipe)
+    {
+        return Err(format!("Beacon was not updated: the shells kept running could not be ended ({e}), so the installer was not run."));
+    }
+    let status = std::process::Command::new(msiexec()).arg("/i").arg(msi).args(["/passive", "/norestart"]).status();
+    drop(held);
+    match status.map(|s| s.code()) {
+        Ok(Some(0)) => Ok(()),
+        Ok(Some(3010 | 1641)) => Err("Beacon is not updated until Windows restarts: the installer could not replace files that were in use.".into()),
+        Ok(Some(1602)) => Err("Beacon was not updated: the installation was cancelled.".into()),
+        Ok(Some(code)) => Err(format!("Beacon was not updated: the Windows installer ended with code {code}.")),
+        Ok(None) => Err("Beacon was not updated: the Windows installer was stopped.".into()),
+        Err(e) => Err(format!("Beacon was not updated: the Windows installer could not be started ({e}).")),
+    }
+}
+
 #[cfg(not(windows))]
-fn wait_for(_pid: u32) {}
+fn run_installer(_msi: &Path, _sum: Option<&str>) -> Result<(), String> {
+    Err("Beacon was not updated: only Windows has an installer to run.".into())
+}
+
+/// Wait up to a minute for the process `pid` to end; whether it has.
+#[cfg(windows)]
+fn wait_for(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    // SAFETY: the handle is checked before use and closed after.
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return true; // gone already
+        }
+        let ended = WaitForSingleObject(handle, 60_000) == WAIT_OBJECT_0;
+        CloseHandle(handle);
+        ended
+    }
+}
+
+#[cfg(not(windows))]
+fn wait_for(_pid: u32) -> bool {
+    true
+}
 
 #[cfg(test)]
 mod tests {
@@ -635,13 +824,25 @@ mod tests {
             builder.append_dir_all("beacon-1.0.0-linux-x86_64", dir.join("pkg")).unwrap();
             builder.into_inner().unwrap().finish().unwrap();
         }
-        let bytes = from_tarball(&tarball, |p| p.ends_with("bin/beacon")).unwrap();
+        let open = |path: &Path| std::fs::File::open(path).unwrap();
+        let bytes = from_tarball(open(&tarball), |p| p.ends_with("bin/beacon")).unwrap();
         assert_eq!(bytes, b"new");
         swap_file(&exe, &dir, &bytes).unwrap();
         assert_eq!(std::fs::read(&exe).unwrap(), b"new");
         assert!(!dir.join(".beacon.new").exists());
+        // On Windows the old one was moved aside under a name of this
+        // update's own, and goes with every other leftover.
+        let aside = dir.join(format!("beacon.old-{}", std::process::id()));
+        assert_eq!(aside.exists(), cfg!(windows));
+        for left in ["beacon.old", "beacon.old-123", "beacon.old-x", "beacon.older"] {
+            std::fs::write(dir.join(left), b"left").unwrap();
+        }
+        tidy(&exe);
+        let left = |name: &str| dir.join(name).exists();
+        assert!(!aside.exists() && !left("beacon.old") && left("beacon.old-123") != cfg!(windows), "leftovers go");
+        assert!(left("beacon.old-x") && left("beacon.older") && left("beacon"), "and nothing else does");
         // The whole tree, for the macOS app.
-        unpack_tarball(&tarball, &dir.join("out")).unwrap();
+        unpack_tarball(&std::fs::read(&tarball).unwrap()[..], &dir.join("out")).unwrap();
         assert!(dir.join("out/beacon-1.0.0-linux-x86_64/bin/beacon").is_file());
         // A zip as the Windows release has it.
         let zipped = dir.join("a.zip");
@@ -651,8 +852,39 @@ mod tests {
             std::io::Write::write_all(&mut zip, b"exe").unwrap();
             zip.finish().unwrap();
         }
-        assert_eq!(from_zip(&zipped, "beacon.exe").unwrap(), b"exe");
-        assert!(from_zip(&zipped, "other.exe").is_err());
+        assert_eq!(from_zip(open(&zipped), "beacon.exe").unwrap(), b"exe");
+        assert!(from_zip(std::io::Cursor::new(std::fs::read(&zipped).unwrap()), "other.exe").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_download_gets_a_folder_nobody_else_made() {
+        let base = std::env::temp_dir().join(format!("beacon-update-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let (a, b) = (private_dir(&base).unwrap(), private_dir(&base).unwrap());
+        assert!(a != b && a.is_dir() && b.is_dir() && a.parent() == Some(&base));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&a).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        // Where no folder can be made, that is said.
+        assert!(private_dir(&base.join("missing")).is_err());
+        assert_eq!(sha256_of(&mut &b"abc"[..]).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_failed_update_is_said_once() {
+        let dir = std::env::temp_dir().join(format!("beacon-update-failed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(take_failure_in(&dir), None);
+        leave_failure_in(&dir, "Beacon was not updated: the Windows installer ended with code 1603.\n");
+        assert_eq!(take_failure_in(&dir).as_deref(), Some("Beacon was not updated: the Windows installer ended with code 1603."));
+        assert_eq!(take_failure_in(&dir), None, "asking forgets it");
+        // A process that does not exist has ended.
+        assert!(wait_for(u32::MAX - 3));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

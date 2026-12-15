@@ -4,9 +4,10 @@
 //!   beacon ctl list [--json]            the panes: id, size, status, session, agent name, title
 //!                                       (status: idle, busy or waiting)
 //!   beacon ctl read <pane> [--lines N]  a pane's text (the last N lines)
-//!   beacon ctl send <pane> <text> [--enter]
-//!                                       type text into a pane
-//!   beacon ctl spawn [command] [--session name]
+//!   beacon ctl send <pane> [--enter] <text>
+//!                                       type text into a pane, and with --enter press
+//!                                       Enter after it. --enter may also come last
+//!   beacon ctl spawn [--session name] [command]
 //!                                       start a shell; prints its pane id. Without a
 //!                                       session it joins the newest window's
 //!   beacon ctl sessions [--json]        the sessions: name, shells, windows, status, seconds since left, what runs
@@ -17,20 +18,68 @@
 //!                                       where there is nobody to ask
 //!   beacon ctl kill <pane>              end a pane's shell
 //!   beacon ctl wait <pane> <text> [--timeout seconds]
-//!                                       wait until the pane shows the text
+//!                                       wait until the pane shows the text, in its
+//!                                       last 2000 lines
 //!   beacon ctl wait <pane> --idle [--timeout seconds]
 //!                                       wait until the pane is not busy
 //!
 //! All take `--pipe <name>` to talk to a daemon other than the user's
 //! own. The exit code is 0 on success, 1 on failure, 2 on bad usage.
+//!
+//! What `send` types and `spawn` runs is taken as it stands from its
+//! first word on, flags and all: `beacon ctl spawn git log --json` runs
+//! just that, so the flags of `ctl` itself come before it. Anywhere, a
+//! `--` ends the flags: `beacon ctl send 3 -- --enter` types `--enter`.
 
-use crate::mcp::tail;
+use crate::mcp::{status_of, tail, wait_for, wait_limit};
 use beacon_mux::{Client, Launch};
 use std::io::{BufRead, ErrorKind, IsTerminal};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: beacon ctl list [--json] | read <pane> [--lines N] | send <pane> <text> [--enter] | spawn [command] [--session name] | sessions [--json] | rename-session <name> <new> | end-session <name> [--yes] | kill <pane> | wait <pane> <text>|--idle [--timeout seconds]   (all: [--pipe name])";
+const USAGE: &str = "usage: beacon ctl list [--json] | read <pane> [--lines N] | send <pane> [--enter] <text> | spawn [--session name] [command] | sessions [--json] | rename-session <name> <new> | end-session <name> [--yes] | kill <pane> | wait <pane> <text>|--idle [--timeout seconds]   (all: [--pipe name]; -- ends the flags)";
+
+/// The longest `wait` waits, in seconds, however long it is asked to.
+const MAX_WAIT: f64 = 30.0 * 24.0 * 3600.0;
+
+/// The words after `ctl`, told apart: the command and what it is given,
+/// and the flags with their values (empty for a flag that takes none).
+fn parse(args: &[String]) -> (Vec<String>, Vec<(String, String)>) {
+    let (mut words, mut flags): (Vec<String>, Vec<(String, String)>) = Default::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        // How many words come before the text that `send` types and the
+        // command that `spawn` runs. Past its first word that is taken
+        // as it stands: its flags are not ours.
+        let before = match words.first().map(String::as_str) {
+            Some("send") => 2,
+            Some("spawn") => 1,
+            _ => usize::MAX,
+        };
+        if words.len() > before {
+            // But for `send <pane> <text> --enter`, as it was always written.
+            if words[0] == "send" && arg == "--enter" && i + 1 == args.len() {
+                flags.push((arg.to_string(), String::new()));
+            } else {
+                words.push(arg.to_string());
+            }
+        } else if arg == "--" {
+            words.extend(args[i + 1..].iter().cloned());
+            break;
+        } else if matches!(arg, "--pipe" | "--lines" | "--timeout" | "--session") {
+            if let Some(value) = args.get(i + 1) {
+                flags.push((arg.to_string(), value.clone()));
+            }
+            i += 1;
+        } else if matches!(arg, "--json" | "--enter" | "--idle" | "--yes") {
+            flags.push((arg.to_string(), String::new()));
+        } else {
+            words.push(arg.to_string());
+        }
+        i += 1;
+    }
+    (words, flags)
+}
 
 /// What ending a session does, as the question to ask before it.
 fn ending(name: &str, shells: usize, windows: usize) -> String {
@@ -59,19 +108,9 @@ fn agreed(question: &str, terminal: bool, input: &mut dyn BufRead) -> std::io::R
 /// Run a `ctl` command; `args` are the words after `ctl`. `shell` is the
 /// command `spawn` runs when none is given. Returns the exit code.
 pub fn run(args: &[String], shell: &str) -> i32 {
-    let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
-    let has = |name: &str| args.iter().any(|a| a == name);
-    // Positional words: everything that is not a flag or a flag's value.
-    let mut words = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--pipe" | "--lines" | "--timeout" | "--session" => i += 1,
-            "--json" | "--enter" | "--idle" | "--yes" => {}
-            word => words.push(word.to_string()),
-        }
-        i += 1;
-    }
+    let (words, flags) = parse(args);
+    let flag = |name: &str| flags.iter().find(|(flag, _)| flag == name).map(|(_, value)| value.clone());
+    let has = |name: &str| flags.iter().any(|(flag, _)| flag == name);
     let Some(command) = words.first().cloned() else {
         eprintln!("{USAGE}");
         return 2;
@@ -107,16 +146,17 @@ pub fn run(args: &[String], shell: &str) -> i32 {
                 }
             }
             ("read", Some(pane)) => {
-                let text = client.read(pane)?;
-                let lines = flag("--lines").and_then(|n| n.parse().ok()).unwrap_or(usize::MAX);
-                println!("{}", tail(&text, lines));
+                // All of it for no number; the daemon cuts it either way.
+                let lines: u32 = flag("--lines").and_then(|n| n.parse().ok()).unwrap_or(0);
+                let text = client.read_tail(pane, lines)?;
+                println!("{}", tail(&text, if lines == 0 { usize::MAX } else { lines as usize }));
             }
             ("send", Some(pane)) if words.len() >= 3 => {
                 let mut text = words[2..].join(" ");
                 if has("--enter") {
                     text.push('\r');
                 }
-                client.read(pane)?; // fails if there is no such pane
+                status_of(&mut client, pane)?; // fails if there is no such pane
                 client.input(pane, text.as_bytes());
                 client.list()?; // an answer after the input proves it was taken
             }
@@ -150,35 +190,20 @@ pub fn run(args: &[String], shell: &str) -> i32 {
                 client.sessions()?; // an answer after the request proves it was taken
             }
             ("kill", Some(pane)) => {
-                client.read(pane)?;
+                status_of(&mut client, pane)?;
                 client.kill(pane);
                 client.list()?;
             }
-            ("wait", Some(pane)) if has("--idle") => {
-                let deadline = Instant::now() + Duration::from_secs_f64(flag("--timeout").and_then(|s| s.parse().ok()).unwrap_or(30.0));
-                // Prints what it ended as: idle, or waiting for the user.
-                loop {
-                    let Some(info) = client.list()?.into_iter().find(|p| p.id == pane) else {
-                        return Err(std::io::Error::other(format!("there is no pane {pane}")));
-                    };
-                    if info.status != beacon_vt::Status::Busy {
-                        println!("{}", info.status.name());
-                        break;
-                    }
-                    if Instant::now() >= deadline {
-                        return Err(std::io::Error::new(ErrorKind::TimedOut, format!("pane {pane} was still busy")));
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-            }
-            ("wait", Some(pane)) if words.len() >= 3 => {
-                let needle = words[2..].join(" ");
-                let deadline = Instant::now() + Duration::from_secs_f64(flag("--timeout").and_then(|s| s.parse().ok()).unwrap_or(30.0));
-                while !client.read(pane)?.contains(&needle) {
-                    if Instant::now() >= deadline {
-                        return Err(std::io::Error::new(ErrorKind::TimedOut, format!("pane {pane} did not show {needle:?} in time")));
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
+            ("wait", Some(pane)) if has("--idle") || words.len() >= 3 => {
+                let needle = (!has("--idle")).then(|| words[2..].join(" "));
+                let limit = wait_limit(flag("--timeout").and_then(|s| s.parse().ok()), MAX_WAIT);
+                let waited = wait_for(&mut client, pane, needle.as_deref(), limit, 0)?;
+                match (waited.done, &needle) {
+                    // Prints what it ended as: idle, or waiting for the user.
+                    (true, None) => println!("{}", waited.status.name()),
+                    (true, Some(_)) => {}
+                    (false, None) => return Err(std::io::Error::new(ErrorKind::TimedOut, format!("pane {pane} was still busy"))),
+                    (false, Some(needle)) => return Err(std::io::Error::new(ErrorKind::TimedOut, format!("pane {pane} did not show {needle:?} in time"))),
                 }
             }
             _ => return Err(std::io::Error::new(ErrorKind::InvalidInput, USAGE)),
@@ -212,6 +237,34 @@ mod tests {
         }
         // With nobody to ask, the answer is not taken from what is piped in.
         assert_eq!(answer("y\n", false), None);
+    }
+
+    #[test]
+    fn flags_end_where_what_is_typed_or_run_begins() {
+        let parsed = |line: &str| {
+            let (words, flags) = parse(&line.split(' ').map(String::from).collect::<Vec<_>>());
+            (words.join(" "), flags.iter().map(|(flag, value)| format!("{flag}={value}")).collect::<Vec<_>>().join(" "))
+        };
+        let is = |words: &str, flags: &str| (words.to_string(), flags.to_string());
+        // What is run or typed keeps its own flags.
+        assert_eq!(parsed("spawn git log --json"), is("spawn git log --json", ""));
+        assert_eq!(parsed("spawn --session work --pipe p git log --session x"), is("spawn git log --session x", "--session=work --pipe=p"));
+        assert_eq!(parsed("send 1 ls --lines 5"), is("send 1 ls --lines 5", ""));
+        assert_eq!(parsed("send 1 git log -- a.rs"), is("send 1 git log -- a.rs", ""));
+        // Enter may be asked for before the text, or as it always was, after it.
+        assert_eq!(parsed("send --enter 1 ls -la"), is("send 1 ls -la", "--enter="));
+        assert_eq!(parsed("send 1 --enter ls --enter x"), is("send 1 ls --enter x", "--enter="));
+        assert_eq!(parsed("send 1 ls -la --enter"), is("send 1 ls -la", "--enter="));
+        // After --, nothing is a flag.
+        assert_eq!(parsed("send 1 -- --enter"), is("send 1 --enter", ""));
+        assert_eq!(parsed("send 1 --enter -- ls --enter"), is("send 1 ls --enter", "--enter="));
+        assert_eq!(parsed("spawn -- --json"), is("spawn --json", ""));
+        assert_eq!(parsed("wait 3 -- --idle"), is("wait 3 --idle", ""));
+        // The other commands take their flags anywhere.
+        assert_eq!(parsed("wait 3 --idle --timeout -1"), is("wait 3", "--idle= --timeout=-1"));
+        assert_eq!(parsed("--pipe p wait 3 two words --timeout 5"), is("wait 3 two words", "--pipe=p --timeout=5"));
+        assert_eq!(parsed("read 2 --lines 5 --json"), is("read 2", "--lines=5 --json="));
+        assert_eq!(parsed("list --pipe"), is("list", ""), "a flag with its value missing says nothing");
     }
 
     #[test]

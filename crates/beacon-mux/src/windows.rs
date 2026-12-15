@@ -24,6 +24,95 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
+/// The identifier of the user this process runs as, in memory aligned
+/// as the system wants it.
+fn user_sid() -> io::Result<Vec<u32>> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{GetLengthSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    // SAFETY: the buffer is aligned for and larger than any TOKEN_USER
+    // with its identifier, which is read only after the call filled it
+    // in and copied out before the buffer goes; the token is closed once.
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut user = [0u64; 32];
+        let mut len = 0u32;
+        let got = GetTokenInformation(token, TokenUser, user.as_mut_ptr().cast(), std::mem::size_of_val(&user) as u32, &mut len);
+        let failed = io::Error::last_os_error();
+        CloseHandle(token);
+        if got == 0 {
+            return Err(failed);
+        }
+        let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        let mut copy = vec![0u32; (GetLengthSid(sid) as usize).div_ceil(4)];
+        std::ptr::copy_nonoverlapping(sid.cast::<u8>(), copy.as_mut_ptr().cast::<u8>(), GetLengthSid(sid) as usize);
+        Ok(copy)
+    }
+}
+
+/// One more instance of the pipe, the first of them if `first`, that
+/// belongs to this user and that nobody else may open: the pipe's name
+/// can be guessed, and what is said over it runs commands.
+fn create(pipe: &str, first: bool) -> io::Result<NamedPipeServer> {
+    use windows_sys::Win32::Security::{ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, InitializeAcl, InitializeSecurityDescriptor, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner};
+    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+    const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+    let mut sid = user_sid()?;
+    // Room for the list's header and its one entry, which ends in the identifier.
+    let mut acl = vec![0u32; (std::mem::size_of::<ACL>() + std::mem::size_of::<ACCESS_ALLOWED_ACE>()).div_ceil(4) + sid.len()];
+    // SAFETY: the list, the identifier and the descriptor that points at
+    // both live until the pipe is made, which copies what it needs; each
+    // is as large and as aligned as the call filling it in expects.
+    unsafe {
+        let mut descriptor: SECURITY_DESCRIPTOR = std::mem::zeroed();
+        let sd: PSECURITY_DESCRIPTOR = (&raw mut descriptor).cast();
+        if InitializeAcl(acl.as_mut_ptr().cast(), (acl.len() * 4) as u32, ACL_REVISION) == 0
+            || AddAccessAllowedAce(acl.as_mut_ptr().cast(), ACL_REVISION, FILE_ALL_ACCESS, sid.as_mut_ptr().cast()) == 0
+            || InitializeSecurityDescriptor(sd, SECURITY_DESCRIPTOR_REVISION) == 0
+            || SetSecurityDescriptorDacl(sd, 1, acl.as_ptr().cast(), 0) == 0
+            || SetSecurityDescriptorControl(sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED) == 0
+            // Said outright: an elevated process would otherwise make it the administrators'.
+            || SetSecurityDescriptorOwner(sd, sid.as_mut_ptr().cast(), 0) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let mut attributes = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 };
+        ServerOptions::new().first_pipe_instance(first).create_with_security_attributes_raw(pipe, (&raw mut attributes).cast())
+    }
+}
+
+/// Fails unless the pipe behind `handle` belongs to the user this
+/// process runs as: anyone can make a pipe by the daemon's name before
+/// the daemon does, and wait to be typed into.
+fn owned_by_us(handle: windows_sys::Win32::Foundation::HANDLE) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, GetLastError};
+    use windows_sys::Win32::Security::{EqualSid, GetKernelObjectSecurity, GetSecurityDescriptorOwner, OWNER_SECURITY_INFORMATION, PSID};
+    let mut us = user_sid()?;
+    let mut descriptor = vec![0u64; 32];
+    // SAFETY: the buffer is as long as the call is told, and holds the
+    // owner the later calls read for as long as they read it.
+    unsafe {
+        let mut needed = 0u32;
+        while GetKernelObjectSecurity(handle, OWNER_SECURITY_INFORMATION, descriptor.as_mut_ptr().cast(), (descriptor.len() * 8) as u32, &mut needed) == 0 {
+            if GetLastError() != ERROR_INSUFFICIENT_BUFFER || needed as usize <= descriptor.len() * 8 {
+                return Err(io::Error::last_os_error());
+            }
+            descriptor = vec![0u64; (needed as usize).div_ceil(8)];
+        }
+        let (mut owner, mut defaulted): (PSID, i32) = (std::ptr::null_mut(), 0);
+        if GetSecurityDescriptorOwner(descriptor.as_mut_ptr().cast(), &mut owner, &mut defaulted) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if owner.is_null() || EqualSid(owner, us.as_mut_ptr().cast()) == 0 {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the session daemon's pipe belongs to another user; nothing was said to it"));
+        }
+    }
+    Ok(())
+}
+
 /// Whether a daemon listens on `pipe`. Does not connect to it.
 pub fn listening(pipe: &str) -> bool {
     use windows_sys::Win32::Foundation::{ERROR_SEM_TIMEOUT, GetLastError};
@@ -91,19 +180,23 @@ pub struct Listener {
 impl Listener {
     /// Fails at once if another daemon already owns the pipe.
     pub fn bind(pipe: &str) -> io::Result<Self> {
-        Ok(Listener { pipe: pipe.to_string(), server: ServerOptions::new().first_pipe_instance(true).create(pipe)? })
+        Ok(Listener { pipe: pipe.to_string(), server: create(pipe, true)? })
     }
 
     /// The next client to connect.
     pub async fn accept(&mut self) -> io::Result<ServerStream> {
         self.server.connect().await?;
-        Ok(std::mem::replace(&mut self.server, ServerOptions::new().create(&self.pipe)?))
+        Ok(std::mem::replace(&mut self.server, create(&self.pipe, false)?))
     }
 }
 
-/// Connect to the daemon on `pipe`: `NotFound` if none is listening.
+/// Connect to the daemon on `pipe`: `NotFound` if none is listening,
+/// `PermissionDenied` if what listens there is another user's.
 pub async fn connect(pipe: &str) -> io::Result<ClientStream> {
-    ClientOptions::new().open(pipe)
+    use std::os::windows::io::AsRawHandle;
+    let client = ClientOptions::new().open(pipe)?;
+    owned_by_us(client.as_raw_handle() as _)?;
+    Ok(client)
 }
 
 /// Quote one argument the way the Windows command-line rules expect.

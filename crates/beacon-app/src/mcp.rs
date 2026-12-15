@@ -19,6 +19,9 @@ const VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_LINES: u64 = 100;
 /// The longest a single wait may last, in seconds.
 const MAX_WAIT: f64 = 600.0;
+/// How many of a pane's last lines a wait for text looks through, each
+/// time it looks.
+const WAIT_LINES: u32 = 2000;
 
 pub struct Server {
     pipe: String,
@@ -71,7 +74,7 @@ fn tools() -> Value {
         },
         {
             "name": "wait_for",
-            "description": "Wait until a pane shows `text`, or, when no text is given, until it is no longer busy. Returns the pane's status and its last lines. Fails if that takes longer than `timeout_seconds` (30 unless given, at most 600).",
+            "description": "Wait until a pane shows `text` in its last 2000 lines, or, when no text is given, until it is no longer busy. Returns the pane's status and its last lines. Fails if that takes longer than `timeout_seconds` (30 unless given, at most 600).",
             "inputSchema": { "type": "object", "properties": { "pane": pane, "text": { "type": "string" }, "timeout_seconds": { "type": "number", "minimum": 0 }, "lines": { "type": "integer", "minimum": 1, "description": "How many lines from the end to return (20 unless given)" } }, "required": ["pane"] }
         }
     ])
@@ -85,6 +88,55 @@ pub fn tail(text: &str, n: usize) -> String {
 
 fn bad(message: impl Into<String>) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, message.into())
+}
+
+/// How long to wait when asked for `seconds`: 30 when nothing was said
+/// or it was no number, no less than nothing, and no more than `most`.
+pub fn wait_limit(seconds: Option<f64>, most: f64) -> Duration {
+    Duration::from_secs_f64(seconds.filter(|s| !s.is_nan()).unwrap_or(30.0).clamp(0.0, most))
+}
+
+/// What a pane is doing; fails if there is no such pane. Asks for the
+/// list, which is small, and not for the pane's text.
+pub fn status_of(client: &mut Client, pane: u64) -> io::Result<Status> {
+    client.list()?.into_iter().find(|p| p.id == pane).map(|p| p.status).ok_or_else(|| io::Error::other(format!("there is no pane {pane}")))
+}
+
+/// How a wait ended.
+pub struct Waited {
+    /// Whether what was waited for came; if not, time ran out.
+    pub done: bool,
+    pub status: Status,
+    /// The pane's last lines, as many as were asked for.
+    pub text: String,
+}
+
+/// Wait up to `limit` until `pane` shows `needle` in its last lines or,
+/// with no needle, until it is not busy. `lines` is how many of its last
+/// lines to give back. Fails if the pane is not there, or goes.
+pub fn wait_for(client: &mut Client, pane: u64, needle: Option<&str>, limit: Duration, lines: usize) -> io::Result<Waited> {
+    let deadline = Instant::now() + limit;
+    let lines = lines.min(u32::MAX as usize);
+    loop {
+        let status = status_of(client, pane)?;
+        // Only a wait for text reads any, and then only the end of it.
+        let (done, shown) = match needle {
+            Some(needle) => {
+                let text = client.read_tail(pane, WAIT_LINES.max(lines as u32))?;
+                (text.contains(needle), Some(text))
+            }
+            None => (status != Status::Busy, None),
+        };
+        if done || Instant::now() >= deadline {
+            let text = match shown {
+                Some(text) => tail(&text, lines),
+                None if lines == 0 => String::new(),
+                None => client.read_tail(pane, lines as u32)?,
+            };
+            return Ok(Waited { done, status, text });
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 impl Server {
@@ -120,7 +172,7 @@ impl Server {
                 let items: Vec<Value> = sessions.iter().map(|s| json!({ "name": s.name, "panes": s.panes, "windows": s.windows, "status": s.status.name() })).collect();
                 Ok(Value::Array(items).to_string())
             }
-            "read_pane" => Ok(tail(&self.client(false)?.read(pane()?)?, lines(DEFAULT_LINES))),
+            "read_pane" => Ok(self.client(false)?.read_tail(pane()?, lines(DEFAULT_LINES).min(u32::MAX as usize) as u32)?),
             "send_input" => {
                 let pane = pane()?;
                 let mut text = args.get("text").and_then(Value::as_str).ok_or_else(|| bad("\"text\" must be a string"))?.to_string();
@@ -128,7 +180,7 @@ impl Server {
                     text.push('\r');
                 }
                 let client = self.client(false)?;
-                client.read(pane)?; // fails if there is no such pane
+                status_of(client, pane)?; // fails if there is no such pane
                 client.input(pane, text.as_bytes());
                 client.list()?; // an answer after the input proves it was taken
                 Ok(format!("sent to pane {pane}"))
@@ -149,7 +201,7 @@ impl Server {
             "kill_pane" => {
                 let pane = pane()?;
                 let client = self.client(false)?;
-                client.read(pane)?;
+                status_of(client, pane)?;
                 client.kill(pane);
                 client.list()?;
                 Ok(format!("ended pane {pane}"))
@@ -157,25 +209,13 @@ impl Server {
             "wait_for" => {
                 let pane = pane()?;
                 let needle = args.get("text").and_then(Value::as_str).filter(|t| !t.is_empty());
-                let limit = args.get("timeout_seconds").and_then(Value::as_f64).unwrap_or(30.0).clamp(0.0, MAX_WAIT);
-                let deadline = Instant::now() + Duration::from_secs_f64(limit);
-                let client = self.client(false)?;
-                loop {
-                    let text = client.read(pane)?;
-                    let status = client.list()?.into_iter().find(|p| p.id == pane).map_or(Status::Idle, |p| p.status);
-                    let done = match needle {
-                        Some(needle) => text.contains(needle),
-                        None => status != Status::Busy,
-                    };
-                    if done {
-                        return Ok(format!("status: {}\n\n{}", status.name(), tail(&text, lines(20))));
-                    }
-                    if Instant::now() >= deadline {
-                        let what = needle.map_or("was still busy".to_string(), |n| format!("did not show {n:?}"));
-                        return Err(io::Error::new(ErrorKind::TimedOut, format!("pane {pane} {what} after {limit} seconds. Its last lines:\n\n{}", tail(&text, lines(20)))));
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
+                let limit = wait_limit(args.get("timeout_seconds").and_then(Value::as_f64), MAX_WAIT);
+                let waited = wait_for(self.client(false)?, pane, needle, limit, lines(20))?;
+                if !waited.done {
+                    let what = needle.map_or("was still busy".to_string(), |n| format!("did not show {n:?}"));
+                    return Err(io::Error::new(ErrorKind::TimedOut, format!("pane {pane} {what} after {} seconds. Its last lines:\n\n{}", limit.as_secs_f64(), waited.text)));
                 }
+                Ok(format!("status: {}\n\n{}", waited.status.name(), waited.text))
             }
             other => Err(bad(format!("there is no tool named \"{other}\""))),
         }
@@ -274,6 +314,15 @@ mod tests {
     }
 
     #[test]
+    fn a_wait_is_as_long_as_asked_within_reason() {
+        assert_eq!(wait_limit(None, MAX_WAIT), Duration::from_secs(30));
+        assert_eq!(wait_limit(Some(2.5), MAX_WAIT), Duration::from_millis(2500));
+        for (asked, given) in [(-1.0, 0.0), (f64::NEG_INFINITY, 0.0), (f64::INFINITY, MAX_WAIT), (1e30, MAX_WAIT), (f64::NAN, 30.0)] {
+            assert_eq!(wait_limit(Some(asked), MAX_WAIT), Duration::from_secs_f64(given), "{asked}");
+        }
+    }
+
+    #[test]
     fn the_protocol_is_answered_without_a_daemon() {
         let mut s = Server::new(crate::testing::pipe("mcp-none"), None, "cmd.exe".into(), "cmd.exe".into());
         let hello = s.handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-03-26", "capabilities": {} } })).unwrap();
@@ -353,6 +402,12 @@ mod tests {
         let (text, failed) = call("wait_for", json!({ "pane": pane, "text": "never-shown", "timeout_seconds": 0.2 }));
         assert!(failed && text.contains("did not show"), "{text}");
         assert!(call("read_pane", json!({ "pane": pane + 50 })).1);
+        for tool in ["send_input", "kill_pane", "wait_for"] {
+            let (text, failed) = call(tool, json!({ "pane": pane + 50, "text": "x" }));
+            assert!(failed && text.contains("no pane"), "{tool}: {text}");
+        }
+        let (text, failed) = call("wait_for", json!({ "pane": pane, "text": "never-shown", "timeout_seconds": -5 }));
+        assert!(failed && text.contains("did not show"), "{text}");
         assert!(call("read_pane", json!({})).1, "pane is required");
         assert!(call("launch_rockets", json!({})).1);
         let (text, failed) = call("start_agent", json!({ "name": "not a name" }));

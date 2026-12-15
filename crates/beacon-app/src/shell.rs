@@ -106,6 +106,15 @@ fn hue_of(rgb: u32) -> Option<f32> {
     Some((hue * 60.0).rem_euclid(360.0))
 }
 
+/// The colour of the dot that says what a shell is doing.
+fn status_dot(t: &Theme, status: Status) -> ui::Color {
+    match status {
+        Status::Waiting => t.waiting,
+        Status::Busy => t.accent,
+        Status::Idle => [t.text_dim[0], t.text_dim[1], t.text_dim[2], 0.6],
+    }
+}
+
 /// A message shown in a corner of the window for a while.
 struct Notice {
     lines: Vec<String>,
@@ -114,8 +123,13 @@ struct Notice {
 }
 
 impl Notice {
+    /// How long it shows: an error longer, to be read.
+    fn life(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(if self.error { 12 } else { 3 })
+    }
+
     fn expired(&self) -> bool {
-        self.born.elapsed() >= std::time::Duration::from_secs(if self.error { 12 } else { 3 })
+        self.born.elapsed() >= self.life()
     }
 }
 
@@ -327,7 +341,7 @@ pub struct Review {
 /// What the settings dialog needs to know, from the shell's own fields.
 macro_rules! settings_cx {
     ($s:ident) => {
-        settings::Cx { s: $s.scale, theme: &$s.theme, config: &$s.config, window: if $s.settings_apart { ($s.settings_size.0 as f32, $s.settings_size.1 as f32) } else { ($s.size.0 as f32, $s.size.1 as f32) }, bindings: &$s.bindings, mono_fonts: &$s.font_lists.0, all_fonts: &$s.font_lists.1, fonts: &$s.fonts, shells: &$s.shells, shaders: &$s.shaders, profiles: &$s.profiles, imports: &$s.imports, file: &$s.config_file }
+        settings::Cx { s: if $s.settings_apart && $s.settings_scale > 0.0 { $s.settings_scale } else { $s.scale }, theme: &$s.theme, config: &$s.config, window: if $s.settings_apart { ($s.settings_size.0 as f32, $s.settings_size.1 as f32) } else { ($s.size.0 as f32, $s.size.1 as f32) }, bindings: &$s.bindings, mono_fonts: &$s.font_lists.0, all_fonts: &$s.font_lists.1, fonts: &$s.fonts, shells: &$s.shells, shaders: &$s.shaders, profiles: &$s.profiles, imports: &$s.imports, file: &$s.config_file }
     };
 }
 
@@ -429,6 +443,7 @@ impl Session {
         let mut reader = pty.take_reader().unwrap();
         let writer = pty.take_writer().unwrap();
         let (tx, rx) = mpsc::channel();
+        let ended = wake.clone();
         thread::spawn(move || {
             let mut buf = vec![0u8; 64 * 1024];
             while let Ok(n) = reader.read(&mut buf) {
@@ -437,7 +452,16 @@ impl Session {
                 }
                 wake();
             }
+            wake(); // the shell is gone: the window has a pane to close
         });
+        // Windows ends no output when the shell ends: its end is waited for.
+        if let Some(wait) = pty.exit_watch() {
+            let wake = ended.clone();
+            thread::spawn(move || {
+                wait();
+                wake();
+            });
+        }
         Self::new(Link::Local { pty, rx }, writer, grid, theme, opts)
     }
 
@@ -551,6 +575,33 @@ impl Session {
     /// Send text that did not come from a key press (input method commit).
     fn text(&mut self, text: &str) {
         self.send(text.as_bytes());
+    }
+
+    /// Take what the daemon sent about this session's pane; a shell of
+    /// this process has nothing to do with it.
+    fn daemon_event(&mut self, event: &beacon_mux::Event, theme: &Theme, cell: (u32, u32)) {
+        use beacon_mux::Event;
+        if self.remote_id().is_none() {
+            return;
+        }
+        match event {
+            Event::Output { bytes, .. } => self.term.write(bytes),
+            Event::Replay { cols, rows, bytes, .. } => {
+                // Rebuild at the size the daemon has; the next
+                // frame fits the pane and tells the daemon.
+                let _ = self.term.resize(*cols, *rows, cell.0, cell.1);
+                self.grid = (*cols, *rows);
+                self.term.write(bytes);
+                self.term.write(theme_colors(theme).as_bytes());
+            }
+            Event::Status { status, .. } => self.status = *status,
+            Event::Exited { .. } | Event::Disconnected => {
+                if let Link::Remote { exited, .. } = &mut self.link {
+                    *exited = true;
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -724,6 +775,13 @@ struct Entry {
     session: Option<usize>,
 }
 
+impl Entry {
+    /// A row of only a label, which does `action`.
+    fn new(label: impl Into<String>, action: Action) -> Self {
+        Entry { dot: None, label: label.into(), hint: String::new(), action, detail: String::new(), session: None }
+    }
+}
+
 /// Let another window of this program come to the front when it is
 /// asked to, which Windows only allows a background window if the one
 /// in front says so.
@@ -780,6 +838,9 @@ pub struct Shell {
     /// it, and what was last drawn there.
     pub settings_apart: bool,
     pub settings_size: (u32, u32),
+    /// The scale factor of the window the dialog is in when it has one
+    /// of its own, which may be on another screen than the terminal's.
+    pub settings_scale: f32,
     pub settings_at: Option<(f32, f32)>,
     settings_quads: Vec<Instance>,
     /// What the settings dialog shows: the settings in effect, the
@@ -857,6 +918,9 @@ pub struct Shell {
     update: Option<crate::update::Release>,
     /// A check or an update is under way.
     updating: bool,
+    /// Whether this copy can update itself, and whether doing so ends
+    /// the shells the daemon keeps: found when the question is put.
+    update_how: Option<(bool, bool)>,
     /// The update is in place: what to start once the window has closed.
     restart: Option<crate::update::Next>,
     /// The session this window showed before the one it shows.
@@ -880,14 +944,31 @@ pub struct Shell {
     pub tab_drag: Option<(usize, (f32, f32))>,
     /// Where the focused pane was drawn in the last frame.
     pane_rect: ui::Rect,
-    /// The divider being dragged, if any.
-    divider_drag: Option<u64>,
+    /// The divider being dragged, if any, and the number of its tab:
+    /// another tab's dividers go by the same ids.
+    divider_drag: Option<(usize, u64)>,
+    /// The number of the tab the last frame showed, whose panes hold
+    /// what they were drawn into; 0 before the first frame.
+    shown: usize,
+    /// Whether the tabs or panes may have changed since the daemon was
+    /// last told how they are arranged.
+    layout_stale: bool,
+    /// What an input method is composing for the terminal, not yet text.
+    preedit: String,
+    /// The last frame lacked glyphs and is to be drawn again.
+    again: bool,
+    /// Where the focused pane's cursor was drawn in the last frame, for
+    /// an input method to put its candidates by, and where it was told.
+    ime_at: Option<ui::Rect>,
+    ime_told: Option<ui::Rect>,
     /// The pane whose scrollbar is being dragged, and how far under the
     /// top of its thumb the pointer holds it.
     bar_drag: Option<(PaneId, f32)>,
     next_pane: PaneId,
-    /// Mouse buttons currently held down over the pane.
+    /// Mouse buttons currently held down, a bit for each.
     buttons_down: u32,
+    /// The program in the pane was sent a press whose release is to come.
+    grabbed: bool,
     /// Fraction of a row left over from smooth wheel scrolling.
     wheel_rest: f32,
     /// A selection drag is in progress.
@@ -928,6 +1009,7 @@ impl Shell {
             settings_frame: Frame::default(),
             settings_apart: false,
             settings_size: (0, 0),
+            settings_scale: 0.0,
             settings_at: None,
             settings_quads: Vec::new(),
             config: config.clone(),
@@ -967,6 +1049,7 @@ impl Shell {
             older: Vec::new(),
             update: None,
             updating: false,
+            update_how: None,
             restart: None,
             last_session: String::new(),
             calling: Vec::new(),
@@ -987,9 +1070,16 @@ impl Shell {
             tab_drag: None,
             pane_rect: ui::Rect::default(),
             divider_drag: None,
+            shown: 0,
+            layout_stale: true,
+            preedit: String::new(),
+            again: false,
+            ime_at: None,
+            ime_told: None,
             bar_drag: None,
             next_pane: 1,
             buttons_down: 0,
+            grabbed: false,
             wheel_rest: 0.0,
             selecting: false,
             last_autoscroll: std::time::Instant::now(),
@@ -1030,7 +1120,7 @@ impl Shell {
         if fonts {
             self.font_size = config.font.size;
             self.fonts = config.fonts();
-            self.rebuild_painter();
+            self.rebuild_painter(true);
         }
         let sel = self.theme.selection;
         self.painter.selection = beacon_vt::Rgb { r: (sel >> 16) as u8, g: (sel >> 8) as u8, b: sel as u8 };
@@ -1060,7 +1150,15 @@ impl Shell {
             lines.truncate(12);
             lines.push("\u{2026}".into());
         }
-        self.notices.push(Notice { lines, error, born: std::time::Instant::now() });
+        let notice = Notice { lines, error, born: std::time::Instant::now() };
+        // Nothing moves while a notice shows: the window is woken when
+        // its time is up, and draws no frames for it until then.
+        let (life, wake) = (notice.life(), self.wake.clone());
+        thread::spawn(move || {
+            thread::sleep(life + std::time::Duration::from_millis(20));
+            wake();
+        });
+        self.notices.push(notice);
         if self.notices.len() > 4 {
             self.notices.remove(0);
         }
@@ -1187,8 +1285,21 @@ impl Shell {
     /// not mention get a tab each. Returns whether there was anything.
     pub fn restore_sessions(&mut self) -> bool {
         let Some(mux) = self.mux.take() else { return false };
-        let mut alive: Vec<beacon_mux::PaneInfo> = mux.panes.clone();
         let saved: Option<SavedLayout> = serde_json::from_slice(&mux.layout).ok();
+        let active = saved.as_ref().map_or(0, |saved| saved.active);
+        // Tabs moved here while no window showed the session come after
+        // those the last window left.
+        let moved = mux.pending_tabs.iter().filter_map(|tab| serde_json::from_slice(tab).ok());
+        let tabs = saved.map(|saved| saved.tabs).unwrap_or_default().into_iter().chain(moved).collect();
+        self.adopt_tabs(&mux, mux.panes.clone(), tabs);
+        self.active = active.min(self.tabs.len().saturating_sub(1));
+        self.mux = Some(mux);
+        !self.tabs.is_empty()
+    }
+
+    /// Give the daemon's panes `alive` tabs in this window: arranged as
+    /// `tabs` say, for those they mention, and a tab each for the rest.
+    fn adopt_tabs(&mut self, mux: &beacon_mux::Client, mut alive: Vec<beacon_mux::PaneInfo>, tabs: Vec<SavedTab>) {
         let (theme, opts, mut next_pane) = (self.theme.clone(), self.config.terminal.clone(), self.next_pane);
         let mut adopt = |remote: u64, alive: &mut Vec<beacon_mux::PaneInfo>| {
             let info = alive.remove(alive.iter().position(|p| p.id == remote)?);
@@ -1199,35 +1310,29 @@ impl Shell {
             next_pane += 1;
             Some((next_pane - 1, PaneState::new(session)))
         };
-        let mut active = 0;
-        if let Some(saved) = saved {
-            for tab in saved.tabs {
-                let mut focus = None;
-                let tree = Tree::from_shape(&tab.shape, |remote| {
-                    let made = adopt(remote, &mut alive)?;
-                    if remote == tab.focus {
-                        focus = Some(made.0);
-                    }
-                    Some(made)
-                });
-                if let Some(tree) = tree {
-                    let focus = focus.or(tree.first()).unwrap_or(0);
-                    self.tabs.push(Tab { name: tab.name, color: tab.rgb.map(|c| c & 0xff_ffff), ..Tab::new(tree, focus, tab.number) });
+        for tab in tabs {
+            let mut focus = None;
+            let tree = Tree::from_shape(&tab.shape, |remote| {
+                let made = adopt(remote, &mut alive)?;
+                if remote == tab.focus {
+                    focus = Some(made.0);
                 }
+                Some(made)
+            });
+            if let Some(tree) = tree {
+                let focus = focus.or(tree.first()).unwrap_or(0);
+                self.tabs.push(Tab { name: tab.name, color: tab.rgb.map(|c| c & 0xff_ffff), ..Tab::new(tree, focus, tab.number) });
             }
-            active = saved.active;
         }
+        // The numbers the saved tabs have are taken: the rest count on from them.
+        self.next_number = self.tabs.iter().map(|t| t.number + 1).max().unwrap_or(1).max(self.next_number);
         for info in alive.clone() {
             if let Some((id, pane)) = adopt(info.id, &mut alive) {
-                self.tabs.push(Tab::new(Tree::new(id, pane), id, self.next_number));
-                self.next_number += 1;
+                self.push_tab(id, pane);
             }
         }
         self.next_pane = next_pane;
-        self.next_number = self.tabs.iter().map(|t| t.number + 1).max().unwrap_or(1).max(self.next_number);
-        self.active = active.min(self.tabs.len().saturating_sub(1));
-        self.mux = Some(mux);
-        !self.tabs.is_empty()
+        self.unique_numbers();
     }
 
     // ----------------------------------------------------------- sessions
@@ -1367,7 +1472,10 @@ impl Shell {
         if self.update.is_none() {
             return self.check_updates(true);
         }
-        if let Err(how) = self.self_update() {
+        let kind = self.self_update();
+        // Found once, here: the list is put together for every frame.
+        self.update_how = Some((kind.is_ok(), matches!(kind, Ok(crate::update::Install::WindowsInstaller(_))) && beacon_mux::listening(&beacon_mux::default_pipe())));
+        if let Err(how) = kind {
             self.notify(&how, false);
         }
         self.palette = Some(Palette { mode: Mode::Update, ..Palette::default() });
@@ -1390,14 +1498,8 @@ impl Shell {
         if self.updating {
             return;
         }
-        // The Windows installer cannot replace a program that runs, and
-        // the session daemon is this program: it ends first.
-        if matches!(kind, crate::update::Install::WindowsInstaller(_)) {
-            let pipe = beacon_mux::default_pipe();
-            if beacon_mux::listening(&pipe) {
-                let _ = beacon_mux::end_daemon(&pipe);
-            }
-        }
+        // The session daemon ends only once the download is checked and
+        // this window has closed: see update::finish.
         self.updating = true;
         self.notify(&format!("Downloading Beacon {}\u{2026}", release.version), false);
         self.job(move || Job::Updated(crate::update::install(&release, &kind)));
@@ -1456,8 +1558,23 @@ impl Shell {
             self.open_layout();
         }
         self.tabs.extend(own);
+        self.unique_numbers();
         if self.tabs.is_empty() {
             self.new_tab(None);
+        }
+    }
+
+    /// A tab is known by its number, to its menu and while it is dragged:
+    /// no two may have the same one. Tabs brought together from a saved
+    /// layout and from this window can; the later of two gets a new one.
+    fn unique_numbers(&mut self) {
+        self.next_number = self.tabs.iter().map(|t| t.number + 1).max().unwrap_or(1).max(self.next_number);
+        let mut seen = std::collections::HashSet::new();
+        for tab in &mut self.tabs {
+            if !seen.insert(tab.number) {
+                tab.number = self.next_number;
+                self.next_number += 1;
+            }
         }
     }
 
@@ -1476,8 +1593,7 @@ impl Shell {
                 continue;
             }
             let Some((id, pane)) = self.spawn_pane_in(tab.command.as_deref(), place.as_deref(), "") else { continue };
-            self.tabs.push(Tab::new(Tree::new(id, pane), id, self.next_number));
-            self.next_number += 1;
+            self.push_tab(id, pane);
         }
         self.active = before.min(self.tabs.len().saturating_sub(1));
         self.tabs.len() > before
@@ -1547,7 +1663,7 @@ impl Shell {
         all.retain(|e| matches(query, &e.label));
         let name = query.trim();
         if !name.is_empty() && !name.starts_with('+') && !self.sessions.iter().any(|s| s.name == name) {
-            all.push(Entry { dot: None, label: format!("Move this tab to a new session \u{201c}{name}\u{201d}"), hint: String::new(), action: Action::MoveTabNew, detail: String::new(), session: None });
+            all.push(Entry::new(format!("Move this tab to a new session \u{201c}{name}\u{201d}"), Action::MoveTabNew));
         }
         all
     }
@@ -1568,9 +1684,9 @@ impl Shell {
         if name.is_empty() || name == self.session_name {
             return;
         }
-        for pane in panes {
-            mux.move_pane(pane, name);
-        }
+        // The tab goes whole: its panes as they are arranged, its name and its colour.
+        let whole = tab.tree.shape(|_, pane| pane.session.remote_id()).map(|shape| SavedTab { number: tab.number, focus: tab.session().and_then(|s| s.remote_id()).unwrap_or(0), shape, name: tab.name.clone(), rgb: tab.color });
+        mux.move_tab(&panes, name, &whole.and_then(|tab| serde_json::to_vec(&tab).ok()).unwrap_or_default());
         // Letting go of the tab ends nothing: its shells are the daemon's.
         self.tabs.remove(self.active);
         self.active = self.active.min(self.tabs.len().saturating_sub(1));
@@ -1601,7 +1717,7 @@ impl Shell {
         let shells = if session.panes == 1 { "its shell".to_string() } else { format!("its {} shells", session.panes) };
         let closes = if session.name == self.session_name { ", and close this window" } else { "" };
         vec![
-            Entry { detail: String::new(), session: None, dot: None, label: format!("Keep session {} running", session.name), hint: String::new(), action: Action::TogglePalette },
+            Entry::new(format!("Keep session {} running", session.name), Action::TogglePalette),
             Entry { detail: String::new(), session: None, dot: Some(session.status), label: format!("End session {} and {shells}{closes}", session.name), hint: String::new(), action: Action::ConfirmEndSession(index) },
         ]
     }
@@ -1629,7 +1745,7 @@ impl Shell {
             let detail = if s.about.is_empty() { shells(s.panes) } else { format!("{}  \u{b7}  {}", shells(s.panes), s.about) };
             all.push(Entry { dot: Some(s.status), label: s.name.clone(), hint, action: Action::AttachSession(i), detail, session: Some(i) });
         }
-        all.push(Entry { detail: String::new(), session: None, dot: None, label: "New session".into(), hint: String::new(), action: Action::NewSession });
+        all.push(Entry::new("New session", Action::NewSession));
         for (i, layout) in self.config.layout.iter().enumerate().filter(|(_, l)| !l.name.is_empty() && !self.sessions.iter().any(|s| s.name == l.name)) {
             let tabs = if layout.tabs.len() == 1 { "1 tab".to_string() } else { format!("{} tabs", layout.tabs.len()) };
             all.push(Entry { detail: String::new(), session: None, dot: None, label: format!("Start {}", layout.name), hint: format!("layout  \u{b7}  {tabs}"), action: Action::StartLayout(i) });
@@ -1638,7 +1754,7 @@ impl Shell {
         // A name that no session has starts one.
         let name = query.trim();
         if !name.is_empty() && !name.starts_with('+') && !self.sessions.iter().any(|s| s.name == name) {
-            all.push(Entry { detail: String::new(), session: None, dot: None, label: format!("New session \u{201c}{name}\u{201d}"), hint: String::new(), action: Action::NewNamedSession });
+            all.push(Entry::new(format!("New session \u{201c}{name}\u{201d}"), Action::NewNamedSession));
         }
         all
     }
@@ -1656,18 +1772,22 @@ impl Shell {
                 events.push(event);
             }
         }
-        let changed = !events.is_empty();
+        if events.is_empty() {
+            return false;
+        }
         let m = self.painter.glyphs.metrics;
-        let colors = theme_colors(&self.theme);
         for event in events {
             use beacon_mux::Event;
             let target = match &event {
                 Event::Output { pane, .. } | Event::Replay { pane, .. } | Event::Exited { pane } | Event::Status { pane, .. } => Some(*pane),
                 _ => None,
             };
-            if matches!(event, Event::Disconnected) {
+            // Output and a new status leave the tabs and panes as they are.
+            self.layout_stale |= !matches!(event, Event::Output { .. } | Event::Status { .. });
+            if matches!(event, Event::Disconnected) && self.mux.take().is_some() {
                 eprintln!("beacon: the session daemon went away");
-                self.mux = None;
+                self.keep_shells = false;
+                self.notify("The session daemon went away, and the shells it kept with it.\nShells started from now on end with this window.", true);
             }
             if let Event::Renamed { name } = &event {
                 self.session_name = name.clone();
@@ -1688,45 +1808,43 @@ impl Shell {
                 continue;
             }
             // A pane started from outside this window gets a tab here.
-            if let (Event::Added { pane, cols, rows, label }, Some(mux)) = (&event, &self.mux)
+            // A tab moved here from another session comes as it was there.
+            if let Event::AddedTab { panes, tab } = &event {
+                if let Some(mux) = self.mux.take() {
+                    self.sidebar |= panes.iter().any(|pane| !pane.label.is_empty());
+                    self.adopt_tabs(&mux, panes.clone(), serde_json::from_slice(tab).ok().into_iter().collect());
+                    self.mux = Some(mux);
+                }
+                continue;
+            }
+            if let (Event::Added { pane, cols, rows, label, cwd }, Some(mux)) = (&event, &self.mux)
                 && let Ok(mut session) = Session::remote(mux.handle(*pane), (*cols, *rows), &self.theme, &self.config.terminal)
             {
                 mux.attach(*pane);
                 session.label = label.clone();
+                session.cwd = cwd.clone(); // where an agent works, for what is done with its changes
                 self.sidebar |= !label.is_empty(); // an agent arrived: show the list
-                self.tabs.push(Tab::new(Tree::new(self.next_pane, PaneState::new(session)), self.next_pane, self.next_number));
+                self.push_tab(self.next_pane, PaneState::new(session));
                 self.next_pane += 1;
-                self.next_number += 1;
                 continue;
             }
-            for tab in &mut self.tabs {
-                for (_, _, state) in tab.tree.leaves_mut() {
-                    let s = &mut state.session;
-                    if s.remote_id().is_none() || (target.is_some() && s.remote_id() != target) {
-                        continue;
+            match target {
+                // What is for one pane goes to it, with no list made of the rest.
+                Some(_) => {
+                    if let Some(state) = self.tabs.iter_mut().find_map(|tab| tab.tree.find_mut(|p| p.session.remote_id() == target)) {
+                        state.session.daemon_event(&event, &self.theme, (m.w as u32, m.h as u32));
                     }
-                    match &event {
-                        Event::Output { bytes, .. } => s.term.write(bytes),
-                        Event::Replay { cols, rows, bytes, .. } => {
-                            // Rebuild at the size the daemon has; the next
-                            // frame fits the pane and tells the daemon.
-                            let _ = s.term.resize(*cols, *rows, m.w as u32, m.h as u32);
-                            s.grid = (*cols, *rows);
-                            s.term.write(bytes);
-                            s.term.write(colors.as_bytes());
+                }
+                None => {
+                    for tab in &mut self.tabs {
+                        for (_, _, state) in tab.tree.leaves_mut() {
+                            state.session.daemon_event(&event, &self.theme, (m.w as u32, m.h as u32));
                         }
-                        Event::Status { status, .. } => s.status = *status,
-                        Event::Exited { .. } | Event::Disconnected => {
-                            if let Link::Remote { exited, .. } = &mut s.link {
-                                *exited = true;
-                            }
-                        }
-                        _ => {}
                     }
                 }
             }
         }
-        changed
+        true
     }
 
     /// Tell the daemon how the tabs and panes are arranged, when that changed.
@@ -1758,18 +1876,25 @@ impl Shell {
     /// when the click was for the menu, to show it or to put it away.
     pub fn tab_menu_at_pointer(&mut self) -> bool {
         let was = self.close_tab_menu();
-        if self.modal() {
-            return was;
-        }
-        let Some((x, y)) = self.pointer else { return was };
-        let index = match self.frame.hit(x, y) {
-            Some(id) if (ID_TAB_CLOSE..ID_PALETTE_ITEM).contains(&id) => id - ID_TAB_CLOSE,
-            Some(id) if (ID_TAB..ID_TAB_CLOSE).contains(&id) => id - ID_TAB,
-            _ => return was,
-        };
-        let Some(tab) = self.tabs.get(index as usize) else { return was };
-        self.tab_menu = Some((tab.number, (x, y)));
+        let (Some(index), Some(at)) = (self.tab_at_pointer(), self.pointer) else { return was };
+        self.tab_menu = Some((self.tabs[index].number, at));
         true
+    }
+
+    /// The tab under the pointer, on its name or on its button to close
+    /// it: what a right click shows the menu of, and a middle click
+    /// closes. None while something is open over the tabs.
+    pub fn tab_at_pointer(&self) -> Option<usize> {
+        let (x, y) = self.pointer?;
+        if self.modal() || self.tab_menu.is_some() {
+            return None;
+        }
+        let index = match self.frame.hit(x, y)? {
+            id @ ID_TAB..ID_TAB_CLOSE => id - ID_TAB,
+            id @ ID_TAB_CLOSE..ID_PALETTE_ITEM => id - ID_TAB_CLOSE,
+            _ => return None,
+        } as usize;
+        (index < self.tabs.len()).then_some(index)
     }
 
     /// Show the menu of the tab at `index` as a right click in its
@@ -1889,9 +2014,14 @@ impl Shell {
 
     pub fn new_tab(&mut self, cmd: Option<&str>) {
         let Some((id, pane)) = self.spawn_pane(cmd) else { return };
+        self.active = self.push_tab(id, pane);
+    }
+
+    /// A new tab of one pane, after the others. Returns where it is.
+    fn push_tab(&mut self, id: PaneId, pane: PaneState) -> usize {
         self.tabs.push(Tab::new(Tree::new(id, pane), id, self.next_number));
         self.next_number += 1;
-        self.active = self.tabs.len() - 1;
+        self.tabs.len() - 1
     }
 
     pub fn close_tab(&mut self, index: usize) {
@@ -1984,7 +2114,7 @@ impl Shell {
         };
         if self.font_zoom != zoom {
             self.font_zoom = zoom;
-            self.rebuild_painter();
+            self.rebuild_painter(false);
         }
     }
 
@@ -1993,15 +2123,16 @@ impl Shell {
     pub fn set_scale(&mut self, scale: f32) {
         if scale != self.scale {
             self.scale = scale;
-            self.rebuild_painter();
+            self.rebuild_painter(false);
         }
     }
 
-    fn rebuild_painter(&mut self) {
-        let selection = self.painter.selection;
-        self.painter = Painter::new((self.font_size + self.font_zoom).max(4.0) * self.scale, self.fonts.clone());
-        self.painter.selection = selection;
-        self.painter.min_contrast = self.config.theme.minimum_contrast;
+    /// Glyphs at the size now asked for, and of other families when
+    /// `families` says those changed. The fonts of the system are not
+    /// gone through again, which takes long enough to be felt.
+    fn rebuild_painter(&mut self, families: bool) {
+        let px = (self.font_size + self.font_zoom).max(4.0) * self.scale;
+        if families { self.painter.set_fonts(px, self.fonts.clone()) } else { self.painter.set_font_px(px) }
     }
 
     pub fn focus_move(&mut self, towards: Move) {
@@ -2103,9 +2234,12 @@ impl Shell {
     /// Read output from every pane and drop panes whose shell exited.
     /// Returns true if anything changed on screen.
     pub fn pump(&mut self) -> bool {
-        let mut changed = self.pump_daemon();
-        changed |= self.review_pump();
-        changed |= self.jobs_pump();
+        let kept = self.mux.is_some();
+        // A notice whose time is up goes with the next frame.
+        let mut changed = self.pump_daemon() | self.notices.iter().any(Notice::expired);
+        let jobs = self.review_pump() | self.jobs_pump();
+        changed |= jobs;
+        self.layout_stale |= jobs;
         let mut exited = Vec::new();
         let mut due: Option<std::time::Instant> = None;
         for (index, tab) in self.tabs.iter_mut().enumerate() {
@@ -2131,7 +2265,12 @@ impl Shell {
             if let Some(name) = agent {
                 self.notify(&format!("Agent {name} has ended. Its branch and worktree are still there."), false);
             }
-            changed = true;
+            (changed, self.layout_stale) = (true, true);
+        }
+        // The daemon went with every shell shown: a shell of this
+        // window's own keeps it open, to say what happened.
+        if kept && self.mux.is_none() && self.tabs.is_empty() {
+            self.new_tab(None);
         }
         // A busy shell goes idle by staying quiet, which sends nothing:
         // come back when the first of them is due.
@@ -2159,8 +2298,32 @@ impl Shell {
                 });
             }
         }
-        self.save_layout();
+        // Output alone moves no tab and no pane: the layout is put
+        // together and compared only after something that could have.
+        if std::mem::take(&mut self.layout_stale) {
+            self.save_layout();
+        }
         changed
+    }
+
+    /// Give the frame's glyphs to the GPU. A frame that found no room
+    /// left for a glyph is shown without it and the glyphs start over:
+    /// the frame is then drawn again, with all of them.
+    fn upload_atlas(&mut self, queue: &wgpu::Queue, renderer: &mut Renderer) {
+        let before = self.painter.glyphs.generation();
+        renderer.upload_atlas(queue, &mut self.painter.glyphs);
+        self.again |= self.painter.glyphs.generation() != before;
+    }
+
+    /// Whether the last frame is to be drawn once more.
+    pub fn take_again(&mut self) -> bool {
+        std::mem::take(&mut self.again)
+    }
+
+    /// Something was done to the window, which may have changed how its
+    /// tabs and panes are arranged: the daemon is told at the next turn.
+    pub fn touched(&mut self) {
+        self.layout_stale = true;
     }
 
     /// Whether a blinking cursor is in the half of its blink that shows.
@@ -2193,9 +2356,17 @@ impl Shell {
     /// mouse for Beacon even when a program tracks it; holding Alt while
     /// dragging selects a rectangle.
     pub fn mouse(&mut self, action: MouseAction, button: Option<MouseButton>, mod_bits: u16) -> bool {
+        // One bit for each button: a release that never comes, or comes
+        // twice, leaves no count out of step.
+        let bit = match button {
+            Some(MouseButton::Left) => 1,
+            Some(MouseButton::Right) => 2,
+            Some(MouseButton::Middle) => 4,
+            _ => 0, // the wheel is turned, not held
+        };
         match action {
-            MouseAction::Press => self.buttons_down += 1,
-            MouseAction::Release => self.buttons_down = self.buttons_down.saturating_sub(1),
+            MouseAction::Press => self.buttons_down |= bit,
+            MouseAction::Release => self.buttons_down &= !bit,
             MouseAction::Motion => {}
         }
         let left = button == Some(MouseButton::Left);
@@ -2207,11 +2378,14 @@ impl Shell {
             return false;
         }
         // Dragging a divider between panes resizes them.
-        if let Some(split) = self.divider_drag {
-            if let (Some((px, py)), Some(tab)) = (self.pointer, self.tabs.get_mut(self.active)) {
+        if let Some((number, split)) = self.divider_drag {
+            let tab = self.tabs.get_mut(self.active).filter(|tab| tab.number == number);
+            let held = tab.is_some();
+            if let (Some((px, py)), Some(tab)) = (self.pointer, tab) {
                 tab.tree.drag_divider(split, px, py);
             }
-            if action == MouseAction::Release && left {
+            // Its tab went out of view or away: there is nothing to hold.
+            if !held || action == MouseAction::Release && left {
                 self.divider_drag = None;
             }
             return false;
@@ -2237,7 +2411,7 @@ impl Shell {
                 && let Some(tab) = self.tabs.get(self.active)
                 && let Some(divider) = tab.tree.divider_at(px, py, 3.0 * self.scale)
             {
-                self.divider_drag = Some(divider.id);
+                self.divider_drag = Some((tab.number, divider.id));
                 return false;
             }
             // The thumb is taken where it is pressed; a press beside it
@@ -2274,7 +2448,13 @@ impl Shell {
         }
 
         self.link = None;
-        let Some((x, y)) = self.pane_pointer() else { return false };
+        // A program that took a press is told of the drag and of the
+        // release wherever the pointer went, at the pane's nearest edge:
+        // else it goes on believing the button held.
+        let grabbed = self.grabbed && action != MouseAction::Press;
+        self.grabbed &= self.buttons_down != 0;
+        let edge = |(px, py): (f32, f32)| ((px - self.pane_rect.x).clamp(0.0, (self.pane_rect.w - 1.0).max(0.0)), (py - self.pane_rect.y).clamp(0.0, (self.pane_rect.h - 1.0).max(0.0)));
+        let Some((x, y)) = self.pane_pointer().or_else(|| self.pointer.filter(|_| grabbed && !self.modal()).map(edge)) else { return false };
         let (geometry, any_pressed, at) = (self.mouse_geometry(), self.buttons_down > 0, self.select_point());
         // With Ctrl held, a link under the pointer is shown, and a click
         // opens it. A program that tracks the mouse keeps it unless Shift
@@ -2296,6 +2476,7 @@ impl Shell {
         let now = self.epoch.elapsed().as_nanos() as u64;
         let Some(s) = self.active_session() else { return false };
         if mod_bits & mods::SHIFT == 0 && s.term.mouse_tracking() && s.mouse(geometry, &MouseInput { action, button, mods: mod_bits, x, y, any_pressed }) {
+            self.grabbed |= action == MouseAction::Press;
             return true;
         }
         if action == MouseAction::Press
@@ -2306,6 +2487,12 @@ impl Shell {
             self.selecting = true;
         }
         false
+    }
+
+    /// The window lost the pointer or the keyboard with buttons held:
+    /// their releases go elsewhere, and none is held as far as it knows.
+    pub fn release_buttons(&mut self) {
+        (self.buttons_down, self.grabbed) = (0, false);
     }
 
     /// Finish a selection drag where the pointer is, if it is known.
@@ -2489,9 +2676,8 @@ impl Shell {
     /// pointer above or below the pane, scroll and extend the selection.
     /// Returns true if another frame is wanted soon.
     pub fn tick(&mut self) -> bool {
-        let showing = !self.focus_mode && !self.notices.is_empty();
         self.notices.retain(|n| !n.expired());
-        self.tick_selection() || showing
+        self.tick_selection()
     }
 
     fn tick_selection(&mut self) -> bool {
@@ -2650,7 +2836,7 @@ impl Shell {
 
     /// Whether the pointer is where the dialog's window is moved by.
     pub fn settings_on_header(&self) -> bool {
-        matches!((&self.settings, self.settings_at), (Some(st), Some(at)) if st.on_header(&self.settings_frame, at, self.scale))
+        matches!((&self.settings, self.settings_at), (Some(st), Some(at)) if st.on_header(&self.settings_frame, at, self.dialog_scale()))
     }
 
     /// Where the window is moved from, as the last frame showed it: the
@@ -2668,12 +2854,17 @@ impl Shell {
         regions
     }
 
+    /// The scale the dialog is drawn at: its own window's, or this one's.
+    fn dialog_scale(&self) -> f32 {
+        if self.settings_apart && self.settings_scale > 0.0 { self.settings_scale } else { self.scale }
+    }
+
     /// Where the settings window is moved from, as its last frame showed it.
     pub fn settings_caption(&self, border: f32) -> crate::caption::Regions {
         let mut regions = crate::caption::Regions { border, ..Default::default() };
         if let Some(st) = &self.settings {
             let size = (self.settings_size.0 as f32, self.settings_size.1 as f32);
-            (regions.caption, regions.above) = st.header(&self.settings_frame, size, self.scale);
+            (regions.caption, regions.above) = st.header(&self.settings_frame, size, self.dialog_scale());
         }
         regions
     }
@@ -2687,7 +2878,7 @@ impl Shell {
             let tree = st.tree(&settings_cx!(self));
             self.settings_frame = ui::render(&tree, (size.0 as f32, size.1 as f32), self.settings_at, &mut self.painter.glyphs, &mut self.settings_quads);
         }
-        renderer.upload_atlas(queue, &mut self.painter.glyphs);
+        self.upload_atlas(queue, renderer);
         renderer.draw_ui(device, queue, target, size, &self.settings_quads, self.theme.panel);
     }
 
@@ -2808,6 +2999,18 @@ impl Shell {
         edits
     }
 
+    /// What an input method is composing for the dialog's field.
+    pub fn settings_preedit(&mut self, text: &str) {
+        if let Some(st) = self.settings.as_mut() {
+            st.preedit(text);
+        }
+    }
+
+    /// The dialog's field being typed in, as it was last drawn.
+    pub fn settings_ime_area(&self) -> Option<ui::Rect> {
+        self.settings.as_ref()?.typing_at(&self.settings_frame)
+    }
+
     // ------------------------------------------------------------- agents
 
     /// Ask for the name of a new agent.
@@ -2828,9 +3031,7 @@ impl Shell {
         };
         let command = self.config.agent.command.clone();
         let Some((id, pane)) = self.spawn_pane_in(Some(&command), Some(&place.path), name) else { return };
-        self.tabs.push(Tab::new(Tree::new(id, pane), id, self.next_number));
-        self.next_number += 1;
-        self.active = self.tabs.len() - 1;
+        self.active = self.push_tab(id, pane);
         self.sidebar = true;
         self.notify(&format!("Agent {name} works on branch {} in {}{}", place.branch, place.path.display(), if made { "" } else { " (an existing worktree)" }), false);
     }
@@ -3095,7 +3296,7 @@ impl Shell {
         let Some(p) = self.review.as_ref().and_then(|r| r.reports.get(&dir)) else { return Vec::new() };
         let commits = agent::count(p.counts.commits, "commit", "commits");
         let files = agent::count(p.uncommitted, "uncommitted change", "uncommitted changes");
-        let entry = |label: String, action| Entry { detail: String::new(), session: None, dot: None, label, hint: String::new(), action };
+        let entry = |label: String, action| Entry::new(label, action);
         if remove {
             let label = match (p.counts.commits > 0, p.uncommitted > 0) {
                 (false, false) => format!("Remove {name}: its pane, its worktree and its branch"),
@@ -3142,7 +3343,7 @@ impl Shell {
     fn stuck_entries(&self, n: usize) -> Vec<Entry> {
         let Some(name) = self.agents().get(n).map(|a| a.2) else { return Vec::new() };
         let Some((_, stuck)) = self.stuck.as_ref().filter(|_| self.stuck_dir(n).is_some()) else { return Vec::new() };
-        let entry = |label: String, action| Entry { detail: String::new(), session: None, dot: None, label, hint: String::new(), action };
+        let entry = |label: String, action| Entry::new(label, action);
         match stuck {
             agent::Stuck::Conflict { branch, into, .. } => vec![
                 entry("Leave it: nothing was changed".into(), Action::TogglePalette),
@@ -3208,9 +3409,7 @@ impl Shell {
                 let repo = repo.clone();
                 self.review = None;
                 if let Some((id, pane)) = self.spawn_pane_in(None, Some(&repo), "") {
-                    self.tabs.push(Tab::new(Tree::new(id, pane), id, self.next_number));
-                    self.next_number += 1;
-                    self.active = self.tabs.len() - 1;
+                    self.active = self.push_tab(id, pane);
                 }
             }
             (agent::Stuck::Conflict { .. } | agent::Stuck::Underway { .. }, Some(n)) if self.review.is_some() => {
@@ -3309,11 +3508,7 @@ impl Shell {
         let body_h = height - 49.0 * s;
         let mut list = ui::col().w(list_w).h(body_h).pad(8.0 * s, 8.0 * s).gap(2.0 * s);
         for (n, (_, _, name, status)) in agents.iter().enumerate() {
-            let dot = match status {
-                Status::Waiting => t.waiting,
-                Status::Busy => t.accent,
-                Status::Idle => [t.text_dim[0], t.text_dim[1], t.text_dim[2], 0.6],
-            };
+            let dot = status_dot(t, *status);
             let mut about = ui::row().gap(8.0 * s);
             match dirs.get(n).and_then(|dir| r.reports.get(dir)) {
                 None => about = about.child(ui::text("Reading\u{2026}", 11.0 * s, t.text_dim)),
@@ -3425,15 +3620,14 @@ impl Shell {
             Mode::RenameTab if name.is_empty() => return vec![Entry { detail: String::new(), session: None, dot: None, label: "Use the automatic name".into(), hint: "Enter".into(), action: Action::AutoTabName(self.naming) }],
             Mode::RenameTab => return one(format!("Name the tab \u{201c}{name}\u{201d}"), Action::ApplyTabName),
             Mode::Older => {
-                let entry = |label: &str, action| Entry { detail: String::new(), session: None, dot: None, label: label.into(), hint: String::new(), action };
+                let entry = |label: &str, action| Entry::new(label, action);
                 return vec![entry("Leave them running", Action::TogglePalette), entry("End them; windows of the earlier version lose their shells", Action::ConfirmEndOlder)];
             }
             Mode::Update => {
-                let entry = |label: String, action| Entry { detail: String::new(), session: None, dot: None, label, hint: String::new(), action };
+                let entry = |label: String, action| Entry::new(label, action);
                 let Some(release) = &self.update else { return Vec::new() };
                 let mut all = Vec::new();
-                if let Ok(kind) = self.self_update() {
-                    let kept = matches!(kind, crate::update::Install::WindowsInstaller(_)) && beacon_mux::listening(&beacon_mux::default_pipe());
+                if let Some((true, kept)) = self.update_how {
                     let label = if kept {
                         format!("Update to Beacon {} and restart; the shells kept running end", release.version)
                     } else if self.persistent() {
@@ -3507,9 +3701,9 @@ impl Shell {
             ("Quit Beacon", Action::CloseWindow),
         ];
         let mut all: Vec<Entry> = fixed.into_iter().map(|(label, action)| Entry { detail: String::new(), session: None, dot: None, label: label.into(), hint: self.hints.get(&action).cloned().unwrap_or_default(), action }).collect();
-        all.extend(self.tabs.iter().enumerate().map(|(i, tab)| Entry { detail: String::new(), session: None, dot: None, label: format!("Go to tab {}: {}", i + 1, tab.title()), hint: String::new(), action: Action::SelectTab(i) }));
-        all.extend(self.profiles.iter().enumerate().filter(|(_, p)| !p.in_use).map(|(i, p)| Entry { detail: String::new(), session: None, dot: None, label: format!("Load profile: {}", p.name), hint: String::new(), action: Action::LoadProfile(i) }));
-        all.extend(self.imports.iter().enumerate().map(|(i, (name, _))| Entry { detail: String::new(), session: None, dot: None, label: format!("Import the look of {name}"), hint: String::new(), action: Action::Import(i) }));
+        all.extend(self.tabs.iter().enumerate().map(|(i, tab)| Entry::new(format!("Go to tab {}: {}", i + 1, tab.title()), Action::SelectTab(i))));
+        all.extend(self.profiles.iter().enumerate().filter(|(_, p)| !p.in_use).map(|(i, p)| Entry::new(format!("Load profile: {}", p.name), Action::LoadProfile(i))));
+        all.extend(self.imports.iter().enumerate().map(|(i, (name, _))| Entry::new(format!("Import the look of {name}"), Action::Import(i))));
         let mut more: Vec<(String, Action)> = Vec::new();
         if self.current_directory().is_some() {
             more.push(("Copy current directory".into(), Action::CopyDirectory));
@@ -3532,7 +3726,7 @@ impl Shell {
         more.push(("Check for updates".into(), Action::CheckUpdates));
         all.extend(more.into_iter().map(|(label, action)| Entry { detail: String::new(), session: None, dot: None, label, hint: self.hints.get(&action).cloned().unwrap_or_default(), action }));
         if !self.older.is_empty() {
-            all.push(Entry { detail: String::new(), session: None, dot: None, label: "End the earlier version\u{2019}s shells\u{2026}".into(), hint: String::new(), action: Action::EndOlder });
+            all.push(Entry::new("End the earlier version\u{2019}s shells\u{2026}", Action::EndOlder));
         }
         if !name.is_empty() {
             let query = name.to_lowercase();
@@ -3565,6 +3759,7 @@ impl Shell {
     /// Text typed or committed by an input method: goes to the palette
     /// when it is open, otherwise to the active terminal.
     pub fn text(&mut self, text: &str) {
+        self.preedit.clear(); // what was being composed is this text now
         if let Some(p) = &mut self.palette {
             p.input.insert(text);
             p.selected = 0;
@@ -3584,13 +3779,39 @@ impl Shell {
         }
     }
 
-    /// Text an input method is still composing (palette only for now).
+    /// Text an input method is still composing: shown where it will go,
+    /// in the palette, the search bar, the dialog or at the terminal's cursor.
     pub fn preedit(&mut self, text: &str) {
+        self.preedit.clear();
         if let Some(p) = &mut self.palette {
             p.input.preedit = text.to_string();
+        } else if self.settings_inside() {
+            self.settings_preedit(text);
         } else if let Some(find) = self.tabs.get_mut(self.active).and_then(|t| t.find_mut()).filter(|find| find.typing) {
             find.input.preedit = text.to_string();
+        } else if !self.reviewing() {
+            self.preedit = text.chars().filter(|c| !c.is_control()).collect();
         }
+    }
+
+    /// Where an input method should show what it offers: by the field
+    /// being typed in, or by the terminal's cursor. Some only when that
+    /// is somewhere else than when this was last asked.
+    pub fn take_ime_area(&mut self) -> Option<ui::Rect> {
+        let at = if self.palette.is_some() {
+            self.overlay_frame.rect(ID_PALETTE)
+        } else if self.settings_inside() {
+            self.settings_ime_area()
+        } else if self.finding() {
+            self.find_frame.rect(ID_FIND)
+        } else {
+            self.ime_at.filter(|_| !self.modal())
+        };
+        if at.is_none() || at == self.ime_told {
+            return None;
+        }
+        self.ime_told = at;
+        at
     }
 
     fn palette_move(&mut self, steps: isize) {
@@ -3905,11 +4126,7 @@ impl Shell {
             // A session: its name and where it stands, what it runs
             // under that, and its own two buttons.
             if let Some(n) = e.session {
-                let dot = El::default().w(7.0 * s).h(7.0 * s).radius(3.5 * s).bg(match e.dot.unwrap_or_default() {
-                    Status::Waiting => t.waiting,
-                    Status::Busy => t.accent,
-                    Status::Idle => [t.text_dim[0], t.text_dim[1], t.text_dim[2], 0.6],
-                });
+                let dot = El::default().w(7.0 * s).h(7.0 * s).radius(3.5 * s).bg(status_dot(t, e.dot.unwrap_or_default()));
                 let button = |id: Id, label: &str| ui::row().id(id).h(24.0 * s).pad(8.0 * s, 0.0).center().radius(6.0 * s).hover_bg(t.hover_strong).hover_fg(t.text).child(ui::text(label, 11.0 * s, t.text_dim));
                 let words_w = (width - 12.0 * s - 24.0 * s - 19.0 * s - 132.0 * s).max(60.0 * s);
                 let top = ui::row().w(words_w).gap(10.0 * s).child(ui::text(e.label.as_str(), 13.0 * s, t.text).bold().truncate()).child(ui::spacer()).child(ui::text(e.hint.as_str(), 11.0 * s, t.text_dim));
@@ -3922,11 +4139,7 @@ impl Shell {
             }
             let mut row = ui::row().id(ID_PALETTE_ITEM + i as Id).h((pitch - 2.0) * s).pad(12.0 * s, 0.0).gap(12.0 * s).radius(6.0 * s).hover_bg(t.hover);
             if let Some(status) = e.dot {
-                row = row.child(El::default().w(7.0 * s).h(7.0 * s).radius(3.5 * s).bg(match status {
-                    Status::Waiting => t.waiting,
-                    Status::Busy => t.accent,
-                    Status::Idle => [t.text_dim[0], t.text_dim[1], t.text_dim[2], 0.6],
-                }));
+                row = row.child(El::default().w(7.0 * s).h(7.0 * s).radius(3.5 * s).bg(status_dot(t, status)));
             }
             if commands && !tabs {
                 let glyph = match e.action {
@@ -4026,6 +4239,7 @@ impl Shell {
         self.frame = ui::render(&tree, window, chrome_pointer, &mut self.painter.glyphs, &mut self.chrome);
         let area = self.frame.slot(ID_PANE).unwrap_or_default();
         self.overlay.clear();
+        self.ime_at = None;
 
         // 2. Panes of the active tab: lay them out, fit each grid to its
         //    rectangle and paint its cells.
@@ -4098,6 +4312,20 @@ impl Shell {
                         pane.instances.extend(link.spans.iter().map(|span| solid(cells(span, m.h - line - s.round(), line), self.theme.accent)));
                     }
                     if let Ok(Some((col, row))) = pane.session.frame.cursor() {
+                        if id == focus {
+                            let (x, y) = (pad + col as f32 * m.w, pad + row as f32 * m.h);
+                            self.ime_at = Some(ui::Rect { x: rect.x + x, y: rect.y + y, w: m.w, h: m.h });
+                            // What an input method is composing shows at the
+                            // cursor, underlined, until it is text.
+                            if !self.preedit.is_empty() {
+                                let px = (self.font_size + self.font_zoom).max(4.0) * s;
+                                let (w, h) = self.painter.glyphs.measure(&self.preedit, Font::Mono, px, false);
+                                let (x, line) = (x.min((rect.w - pad - w).max(pad)), s.round().max(1.0));
+                                pane.instances.push(solid(ui::Rect { x, y, w, h: m.h }, [bg[0], bg[1], bg[2], 1.0]));
+                                self.painter.glyphs.push_run(&self.preedit, Font::Mono, px, false, x, y + (m.h - h) / 2.0, self.theme.text, &mut pane.instances);
+                                pane.instances.push(solid(ui::Rect { x, y: y + m.h - line, w, h: line }, self.theme.accent));
+                            }
+                        }
                         let at = [pad + col as f32 * m.w, rect.h - (pad + row as f32 * m.h), m.w, m.h];
                         if at != pane.cursor.current {
                             pane.cursor = CursorInputs { previous: pane.cursor.current, current: at, color: cursor_color, changed_at: time };
@@ -4178,11 +4406,23 @@ impl Shell {
         }
 
         // 3. GPU: glyphs, one texture per pane, then the window.
-        renderer.upload_atlas(queue, &mut self.painter.glyphs);
+        self.upload_atlas(queue, renderer);
         let mut draws = Vec::new();
+        // A tab that went out of view lets go of what its panes were
+        // drawn into: a window's worth of memory for each of them.
+        let showing = self.tabs.get(self.active).map_or(0, |tab| tab.number);
+        if showing != self.shown {
+            if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.number == self.shown) {
+                for (_, _, pane) in tab.tree.leaves_mut() {
+                    (pane.surface, pane.drawn, pane.instances) = (None, false, Vec::new());
+                }
+            }
+            self.shown = showing;
+        }
         if let Some(tab) = self.tabs.get_mut(self.active) {
             for (_, rect, pane) in tab.tree.leaves_mut() {
                 if !pane.drawn {
+                    pane.surface = None; // hidden behind a zoomed pane
                     continue;
                 }
                 let size = (rect.w.max(1.0) as u32, rect.h.max(1.0) as u32);
