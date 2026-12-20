@@ -21,3 +21,12 @@ multiple-versions = "allow"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+
+[advisories]
+ignore = [
+    # ttf-parser is unmaintained. It comes in only through the font stack
+    # (cosmic-text -> fontdb, winit -> sctk-adwaita -> ab_glyph ->
+    # owned_ttf_parser); nothing Beacon depends on directly offers a
+    # version without it. Drop this when those crates move off it.
+    { id = "RUSTSEC-2026-0192", reason = "unmaintained ttf-parser, only reached through the font stack; no upgrade path yet" },
+]

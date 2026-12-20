@@ -9,5 +9,5 @@ publish.workspace = true
 
 [dependencies]
 beacon-render.workspace = true
-taffy = "0.16.1"
+taffy = "0.17.0"
 unicode-segmentation = "1.14.0"

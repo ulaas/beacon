@@ -10,10 +10,10 @@ publish.workspace = true
 [dependencies]
 beacon-vt.workspace = true
 beacon-pty.workspace = true
-tokio = { version = "1.54.1", features = ["rt", "net", "io-util", "sync", "time", "macros"] }
+tokio = { version = "1.55.0", features = ["rt", "net", "io-util", "sync", "time", "macros"] }
 
 [target."cfg(unix)".dependencies]
-libc = "0.2"
+libc = "0.2.192"
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Pipes", "Win32_System_Threading"] }
