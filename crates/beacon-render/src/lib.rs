@@ -11,7 +11,7 @@ mod gpu;
 mod sprites;
 
 pub use glyphs::{CellMetrics, Font, Fonts, Glyphs};
-pub use gpu::{CursorInputs, CustomShader, PaneDraw, PaneSurface, Renderer, check_custom_shader};
+pub use gpu::{CursorInputs, CustomShader, Motion, PaneDraw, PaneSurface, Renderer, check_custom_shader};
 
 use beacon_vt::{CellStyle, RenderState, Rgb, Underline};
 use bytemuck::{Pod, Zeroable};

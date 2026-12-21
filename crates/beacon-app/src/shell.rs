@@ -4437,6 +4437,10 @@ impl Shell {
                 }
             }
         }
+        // An effect that moves by itself goes on in the next frame; one
+        // that stands still is drawn again only when something changes.
+        let motion = renderer.motion();
+        self.again |= draws.iter().any(|draw| draw.shader && motion.goes_on(time, draw.cursor.changed_at));
         renderer.compose(device, queue, target, size, &self.chrome, &draws, &self.overlay, time);
     }
 }

@@ -2,6 +2,8 @@
 //! format Ghostty and Shadertoy use, kept in the program itself; the
 //! settings name one as `builtin:<id>`.
 
+use beacon_render::Motion;
+
 pub struct Effect {
     /// The name in the config file, after `builtin:`.
     pub id: &'static str,
@@ -9,6 +11,18 @@ pub struct Effect {
     pub name: &'static str,
     pub about: &'static str,
     pub source: &'static str,
+}
+
+impl Effect {
+    /// When its picture changes by itself. The effects that follow the
+    /// cursor's moves are over after the time their files give them.
+    pub fn motion(&self) -> Motion {
+        match self.id {
+            "cursor-trail" => Motion::AfterCursor(0.35),
+            "cursor-ripple" => Motion::AfterCursor(0.6),
+            _ => Motion::of(self.source),
+        }
+    }
 }
 
 /// What a `shader-file` setting starts with to name one of these.
@@ -64,6 +78,18 @@ mod tests {
             if let Err(e) = beacon_render::check_custom_shader(effect.source) {
                 panic!("{}: {e}", effect.id);
             }
+        }
+    }
+
+    #[test]
+    fn effects_that_stand_still_are_not_drawn_over_and_over() {
+        let still: Vec<&str> = EFFECTS.iter().filter(|e| e.motion() == Motion::Still).map(|e| e.id).collect();
+        assert_eq!(still, ["glow", "scanlines", "amber", "green", "night", "greyscale", "vignette", "reading-line", "spotlight", "pixels"]);
+        // The time each cursor effect is given is the one in its file.
+        for (id, seconds) in [("cursor-trail", "since / 0.35"), ("cursor-ripple", "since / 0.6")] {
+            let effect = EFFECTS.iter().find(|e| e.id == id).unwrap();
+            assert!(effect.source.contains(seconds), "{id}");
+            assert!(matches!(effect.motion(), Motion::AfterCursor(_)), "{id}");
         }
     }
 

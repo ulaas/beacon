@@ -94,6 +94,39 @@ pub fn check_custom_shader(source: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// When a shader's picture changes though nothing in the pane does. In
+/// order: of several shaders, the greatest is that of them all.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+pub enum Motion {
+    /// Never: what it draws once stays right until the pane changes.
+    Still,
+    /// For this many seconds after the cursor moved.
+    AfterCursor(f32),
+    /// All the time.
+    Always,
+}
+
+impl Motion {
+    /// What the source of a shader tells: one that names none of the
+    /// inputs that change by themselves draws the same picture each time.
+    /// (A name in a comment counts too: that only costs frames.)
+    pub fn of(source: &str) -> Motion {
+        const CHANGING: [&str; 5] = ["iTime", "iTimeDelta", "iFrameRate", "iFrame", "iDate"];
+        let names = source.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+        if names.into_iter().any(|name| CHANGING.contains(&name)) { Motion::Always } else { Motion::Still }
+    }
+
+    /// Whether a pane drawn at `time`, whose cursor last moved at
+    /// `changed_at`, is to be drawn again for the effect to go on.
+    pub fn goes_on(self, time: f32, changed_at: f32) -> bool {
+        match self {
+            Motion::Still => false,
+            Motion::AfterCursor(seconds) => time - changed_at < seconds,
+            Motion::Always => true,
+        }
+    }
+}
+
 /// What a custom shader is told about the pane's cursor. Rectangles are
 /// x, y of the top-left corner (y measured up from the pane's bottom),
 /// width and height, in pixels.
@@ -192,6 +225,8 @@ pub struct PaneDraw<'a> {
 pub struct CustomShader {
     window: wgpu::RenderPipeline,
     between: wgpu::RenderPipeline,
+    /// As its source tells; whoever knows the shader better may say so.
+    pub motion: Motion,
 }
 
 pub struct Renderer {
@@ -397,7 +432,7 @@ impl Renderer {
                 cache: None,
             })
         };
-        let shader = CustomShader { window: pipeline(self.window_format), between: pipeline(PANE_FORMAT) };
+        let shader = CustomShader { window: pipeline(self.window_format), between: pipeline(PANE_FORMAT), motion: Motion::of(source) };
         let info = pollster::block_on(module.get_compilation_info());
         let error = pollster::block_on(scope.pop());
         // Prefer the compiler's own messages; line numbers are shifted back
@@ -430,6 +465,12 @@ impl Renderer {
     /// Whether this device can draw sub-pixel (LCD) text.
     pub fn subpixel_capable(&self) -> bool {
         self.dual
+    }
+
+    /// When the effect in use changes by itself (the built-in one, used
+    /// when there is no custom shader, has scanlines that move).
+    pub fn motion(&self) -> Motion {
+        self.custom.iter().map(|shader| shader.motion).reduce(|a, b| if b > a { b } else { a }).unwrap_or(Motion::Always)
     }
 
     pub fn has_custom_shader(&self) -> bool {
@@ -671,7 +712,26 @@ fn cell_source(dual: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::Motion;
     use wgpu::naga;
+
+    #[test]
+    fn a_shader_moves_when_it_names_an_input_that_does() {
+        assert_eq!(Motion::of("float a = iResolution.x + iCurrentCursor.y;"), Motion::Still);
+        assert_eq!(Motion::of("float a = sin(iTime*2.0);"), Motion::Always);
+        assert_eq!(Motion::of("#define T iTime\nfloat a = T;"), Motion::Always);
+        assert_eq!(Motion::of("int a = iFrame;"), Motion::Always);
+        // Whole names only: this one stands still between two moves.
+        assert_eq!(Motion::of("float a = iTimeCursorChange;"), Motion::Still);
+        assert!(Motion::Still < Motion::AfterCursor(0.1) && Motion::AfterCursor(0.1) < Motion::AfterCursor(0.6) && Motion::AfterCursor(9.0) < Motion::Always);
+    }
+
+    #[test]
+    fn an_effect_of_the_cursor_ends_after_its_time() {
+        assert!(!Motion::Still.goes_on(5.0, 5.0) && Motion::Always.goes_on(500.0, 5.0));
+        let trail = Motion::AfterCursor(0.35);
+        assert!(trail.goes_on(5.0, 5.0) && trail.goes_on(5.3, 5.0) && !trail.goes_on(5.4, 5.0));
+    }
 
     #[test]
     fn the_cell_shader_is_valid_both_ways() {

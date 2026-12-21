@@ -95,7 +95,8 @@ async fn device(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) 
 fn load_shader(config: &Config, device: &wgpu::Device, renderer: &mut Renderer) -> Option<String> {
     let mut shaders = Vec::new();
     for file in config.shader_files() {
-        let source = match (effects::named(file), config.shader_path(file)) {
+        let effect = effects::named(file);
+        let source = match (effect, config.shader_path(file)) {
             // One that comes with the program, by name.
             (Some(Some(effect)), _) => Ok((effect.source.to_string(), file.clone())),
             (Some(None), _) => Err(("There is no built-in effect of that name.".to_string(), file.clone())),
@@ -103,7 +104,12 @@ fn load_shader(config: &Config, device: &wgpu::Device, renderer: &mut Renderer) 
             (None, None) => continue,
         };
         match source.and_then(|(source, shown)| renderer.compile_custom_shader(device, &source).map_err(|e| (e, shown))) {
-            Ok(shader) => shaders.push(shader),
+            Ok(mut shader) => {
+                if let Some(Some(effect)) = effect {
+                    shader.motion = effect.motion();
+                }
+                shaders.push(shader);
+            }
             Err((e, shown)) => return Some(format!("Shader {}\n{e}\nThe effect is unchanged.", shown.display())),
         }
     }
@@ -740,8 +746,8 @@ impl App {
         g.window.pre_present_notify();
         g.queue.present(frame);
         watchdog::stage(watchdog::Stage::Events);
-        if g.shell.shader_on || animating || g.shell.take_again() {
-            g.window.request_redraw(); // the effect animates, or a drag is autoscrolling
+        if g.shell.take_again() || animating {
+            g.window.request_redraw(); // the shader effect moves, or a drag is autoscrolling
         }
     }
 
