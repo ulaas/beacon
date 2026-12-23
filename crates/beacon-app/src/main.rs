@@ -81,13 +81,52 @@ use winit::{
     window::{CursorIcon, ResizeDirection, Window, WindowId},
 };
 
-async fn device(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> (wgpu::Adapter, wgpu::Device, wgpu::Queue) {
-    let adapter = instance
-        .request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: surface, ..Default::default() })
-        .await
-        .expect("no GPU adapter");
+/// A graphics instance made from `desc`, a surface on `window` if one
+/// is given, and the adapter to draw on it with. If there is no such
+/// adapter, all of it is made again allowing adapters whose drivers are
+/// not yet certified conformant, which wgpu otherwise hides: Linux on
+/// Apple silicon, for one, has only such a driver. A conformant one is
+/// used wherever there is one.
+fn gpu(desc: impl Fn() -> wgpu::InstanceDescriptor, window: Option<&Arc<Window>>) -> (wgpu::Instance, Option<wgpu::Surface<'static>>, wgpu::Adapter) {
+    let mut lenient = false;
+    loop {
+        let mut d = desc();
+        if lenient {
+            d.flags |= wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER;
+        }
+        let instance = wgpu::Instance::new(d);
+        let surface = window.map(|w| instance.create_surface(w.clone()).unwrap());
+        let options = wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: surface.as_ref(), ..Default::default() };
+        match pollster::block_on(instance.request_adapter(&options)) {
+            Ok(adapter) => return (instance, surface, adapter),
+            Err(e) if lenient => panic!("no GPU adapter: {e:?}"),
+            Err(_) => lenient = true,
+        }
+    }
+}
+
+/// The graphics instance a window is drawn with: on `backend` if one
+/// was asked for.
+fn window_instance(backend: Option<wgpu::Backends>) -> wgpu::InstanceDescriptor {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    if let Some(backends) = backend {
+        desc.backends = backends;
+    }
+    // The DX12 backend alone gives Windows the see-through swap chain
+    // the window is made for: see `resumed`.
+    #[cfg(windows)]
+    {
+        if backend.is_none() {
+            desc.backends = wgpu::Backends::DX12;
+        }
+        desc.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+    }
+    desc
+}
+
+async fn device(adapter: &wgpu::Adapter) -> (wgpu::Device, wgpu::Queue) {
     let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor { required_features: adapter.features() & wgpu::Features::DUAL_SOURCE_BLENDING, ..Default::default() }).await.expect("no GPU device");
-    (adapter, device, queue)
+    (device, queue)
 }
 
 /// Compile the shaders the settings name, if any, and put them to use.
@@ -185,8 +224,8 @@ struct SnapshotArgs {
 }
 
 fn snapshot(a: SnapshotArgs) {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let (adapter, device, queue) = pollster::block_on(device(&instance, None));
+    let (_instance, _, adapter) = gpu(wgpu::InstanceDescriptor::new_without_display_handle, None);
+    let (device, queue) = pollster::block_on(device(&adapter));
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let mut renderer = Renderer::new(&device, format);
     if let Some(problem) = load_shader(&a.config, &device, &mut renderer) {
@@ -986,10 +1025,6 @@ impl ApplicationHandler<()> for App {
         if let Some((x, y)) = self.position {
             attrs = attrs.with_position(winit::dpi::PhysicalPosition::new(x, y));
         }
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        if let Some(backends) = self.backend {
-            desc.backends = backends;
-        }
         #[cfg(windows)]
         {
             use winit::platform::windows::WindowAttributesExtWindows;
@@ -1007,10 +1042,6 @@ impl ApplicationHandler<()> for App {
             // bitmap and a DirectComposition swap chain, which only the
             // DX12 backend provides, and both are fixed when it is made.
             attrs = attrs.with_no_redirection_bitmap(true).with_system_backdrop(backdrop_type(look.backdrop));
-            if self.backend.is_none() {
-                desc.backends = wgpu::Backends::DX12;
-            }
-            desc.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
         }
         #[cfg(target_os = "macos")]
         {
@@ -1031,9 +1062,10 @@ impl ApplicationHandler<()> for App {
         let caption = caption::install(&window);
         #[cfg(target_os = "macos")]
         macos::place_window_buttons(&window, shell::TITLE_BAR_HEIGHT as f64, look.focus_mode);
-        let instance = wgpu::Instance::new(desc);
-        let surface = instance.create_surface(window.clone()).unwrap();
-        let (adapter, device, queue) = pollster::block_on(device(&instance, Some(&surface)));
+        let backend = self.backend;
+        let (instance, surface, adapter) = gpu(|| window_instance(backend), Some(&window));
+        let surface = surface.expect("a surface on the window");
+        let (device, queue) = pollster::block_on(device(&adapter));
         let size = window.inner_size();
         let caps = surface.get_capabilities(&adapter);
         let format = caps.formats.iter().copied().find(|f| f.remove_srgb_suffix() == *f).unwrap_or(caps.formats[0]);
