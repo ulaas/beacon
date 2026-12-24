@@ -8,6 +8,8 @@
 //!   beacon --settings <page>       open the settings with the window, on that page (appearance, colours, ...)
 //!   beacon --session <name>        a window on the session of that name, made if there is none
 //!   beacon --profile <name>        a window with the settings of that profile (see profiles.rs)
+//!   beacon -e <program> [args]     a window that runs that program and closes when it ends
+//!     [--app-id <id>] [--title <title>] [--working-directory <dir>]   for launchers; also without -e
 //!   beacon --daemon [--pipe name]  the session daemon (normally started by a window)
 //!   beacon --end-sessions          end every shell the session daemon holds
 //!   beacon ctl <command>           script the session daemon (see ctl.rs)
@@ -41,6 +43,7 @@ mod effects;
 mod integration;
 mod keymap;
 mod keys;
+mod launch;
 #[cfg(target_os = "macos")]
 mod macos;
 mod mcp;
@@ -170,7 +173,7 @@ fn daemon(config: &Config) -> Option<(String, beacon_mux::Launch)> {
     }
 }
 
-fn open_tabs(shell: &mut Shell, config: &Config) {
+fn open_tabs(shell: &mut Shell, config: &Config, launch: &launch::Launch) {
     if config.session.persist
         && let Some((pipe, launch)) = daemon(config)
     {
@@ -179,8 +182,10 @@ fn open_tabs(shell: &mut Shell, config: &Config) {
         }
         shell.connect_sessions(&pipe, launch);
     }
-    if !shell.restore_sessions() && !shell.open_layout() {
-        shell.new_tab(None);
+    if launch.command.is_some() {
+        shell.new_tab_in(launch.command.as_deref(), launch.dir.as_deref());
+    } else if !shell.restore_sessions() && (launch.dir.is_some() || !shell.open_layout()) {
+        shell.new_tab_in(None, launch.dir.as_deref());
     }
 }
 
@@ -221,6 +226,7 @@ struct SnapshotArgs {
     /// 'h' 'j' 'k' 'l' to move focus left, down, up, right.
     split: String,
     config: Config,
+    launch: launch::Launch,
 }
 
 fn snapshot(a: SnapshotArgs) {
@@ -236,7 +242,7 @@ fn snapshot(a: SnapshotArgs) {
     shell.hints = keymap.hints();
     shell.bindings = keymap.bindings();
     shell.config_file = Config::path(explicit_config(&std::env::args().collect::<Vec<_>>()).as_deref()).map(|p| p.display().to_string()).unwrap_or_default();
-    open_tabs(&mut shell, &a.config);
+    open_tabs(&mut shell, &a.config, &a.launch);
     println!("tabs at start: {}{}", shell.tabs.len(), if shell.persistent() { " (session daemon)" } else { "" });
     for _ in 1..a.tabs {
         shell.new_tab(None);
@@ -494,6 +500,8 @@ struct App {
     /// When to try again to draw, after a frame was not to be had.
     retry: Option<Instant>,
     args: Vec<String>,
+    /// What the launcher asked of this window.
+    launch: launch::Launch,
     /// Files the watcher thread checks, and its signal that one changed.
     watched: Arc<Mutex<Vec<PathBuf>>>,
     reload: Arc<AtomicBool>,
@@ -1021,7 +1029,7 @@ impl ApplicationHandler<()> for App {
             return;
         }
         let look = self.config.window.clone();
-        let mut attrs = Window::default_attributes().with_title("Beacon").with_visible(false).with_decorations(false).with_transparent(true).with_inner_size(winit::dpi::LogicalSize::new(1100.0, 700.0));
+        let mut attrs = Window::default_attributes().with_title(self.launch.title.as_deref().unwrap_or("Beacon")).with_visible(false).with_decorations(false).with_transparent(true).with_inner_size(winit::dpi::LogicalSize::new(1100.0, 700.0));
         if let Some((x, y)) = self.position {
             attrs = attrs.with_position(winit::dpi::PhysicalPosition::new(x, y));
         }
@@ -1055,7 +1063,9 @@ impl ApplicationHandler<()> for App {
             // The name the desktop knows the program by: that of the entry
             // `cargo xtask install` writes, whose icon the window then gets.
             use winit::platform::wayland::WindowAttributesExtWayland;
-            attrs = attrs.with_name(NAME_TERMINAL, NAME_TERMINAL);
+            // A launcher may give the window another, to tell it by.
+            let name = self.launch.app_id.as_deref().unwrap_or(NAME_TERMINAL);
+            attrs = attrs.with_name(name, name);
         }
         let window = Arc::new(el.create_window(attrs).unwrap());
         window.set_ime_allowed(true);
@@ -1104,7 +1114,7 @@ impl ApplicationHandler<()> for App {
         shell.hints = self.keymap.hints();
         shell.bindings = self.keymap.bindings();
         shell.config_file = self.config_path().map(|p| p.display().to_string()).unwrap_or_default();
-        open_tabs(&mut shell, &self.config);
+        open_tabs(&mut shell, &self.config, &self.launch);
         // Once a day, unless the settings say not to: is there a newer Beacon?
         shell.check_updates(false);
         for problem in std::mem::take(&mut self.problems).into_iter().chain(shader_problem) {
@@ -1873,7 +1883,7 @@ fn main() {
     }
     #[cfg(target_os = "macos")]
     take_login_path();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (launch, args) = launch::Launch::take(std::env::args().skip(1).collect());
     // Run the Windows installer of an update once the window that
     // downloaded it has closed, then start the new version.
     if args.first().is_some_and(|a| a == "--finish-update") {
@@ -2006,6 +2016,7 @@ fn main() {
                 <[u16; 4]>::try_from(v).ok()
             }),
             config,
+            launch,
         });
         return;
     }
@@ -2030,7 +2041,7 @@ fn main() {
             }
         });
     }
-    let mut app = App { retry: None, own_write: None, effects: None, told: problems.clone(), held: Vec::new(), args: args.clone(), watched, reload, problems, proxy: event_loop.create_proxy(), config, keymap, backend, position: get("--pos").and_then(|s| s.split_once(',').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap()))), gfx: None, modifiers: ModifiersState::empty(), last_title_click: None, started: Instant::now(), restart: None };
+    let mut app = App { retry: None, own_write: None, effects: None, told: problems.clone(), held: Vec::new(), args: args.clone(), launch, watched, reload, problems, proxy: event_loop.create_proxy(), config, keymap, backend, position: get("--pos").and_then(|s| s.split_once(',').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap()))), gfx: None, modifiers: ModifiersState::empty(), last_title_click: None, started: Instant::now(), restart: None };
     watchdog::start();
     event_loop.run_app(&mut app).unwrap();
     // After an update, the new version takes over once this one has let

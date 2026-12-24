@@ -75,7 +75,7 @@ fn exec_quote(arg: &str) -> String {
 fn desktop_entry(program: &Path) -> String {
     let program = program.to_string_lossy();
     format!(
-        "[Desktop Entry]\nType=Application\nName=Beacon\nGenericName=Terminal\nComment=A terminal with tabs, panes and sessions that outlive the window\nTryExec={program}\nExec={}\nIcon={APP_ID}\nTerminal=false\nCategories=System;TerminalEmulator;\nKeywords=shell;prompt;command;commandline;\nStartupNotify=true\nStartupWMClass={APP_ID}\n",
+        "[Desktop Entry]\nType=Application\nName=Beacon\nGenericName=Terminal\nComment=A terminal with tabs, panes and sessions that outlive the window\nTryExec={program}\nExec={}\nIcon={APP_ID}\nTerminal=false\nCategories=System;TerminalEmulator;\nKeywords=shell;prompt;command;commandline;\nStartupNotify=true\nStartupWMClass={APP_ID}\nX-TerminalArgExec=-e\nX-TerminalArgAppId=--app-id=\nX-TerminalArgTitle=--title=\nX-TerminalArgDir=--working-directory=\n",
         exec_quote(&program)
     )
 }
@@ -203,6 +203,7 @@ mod tests {
         let entry = desktop_entry(Path::new("/opt/my apps/beacon"));
         assert!(entry.contains("\nExec=\"/opt/my apps/beacon\"\n") && entry.contains("\nTryExec=/opt/my apps/beacon\n"), "{entry}");
         assert!(entry.contains("\nIcon=beacon\n") && entry.contains("\nStartupWMClass=beacon\n"), "{entry}");
+        assert!(entry.contains("\nX-TerminalArgExec=-e\n"), "{entry}");
         let entry = settings_entry(Path::new("/opt/my apps/beacon"));
         assert!(entry.contains("\nIcon=beacon\n") && entry.contains("\nStartupWMClass=beacon-settings\n") && entry.contains("\nNoDisplay=true\n"), "{entry}");
     }

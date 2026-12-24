@@ -2017,6 +2017,13 @@ impl Shell {
         self.active = self.push_tab(id, pane);
     }
 
+    /// A new tab in the directory `dir`, or where the focused pane is.
+    pub fn new_tab_in(&mut self, cmd: Option<&str>, dir: Option<&std::path::Path>) {
+        let Some(dir) = dir.filter(|d| d.is_dir()) else { return self.new_tab(cmd) };
+        let Some((id, pane)) = self.spawn_pane_in(cmd, Some(dir), "") else { return };
+        self.active = self.push_tab(id, pane);
+    }
+
     /// A new tab of one pane, after the others. Returns where it is.
     fn push_tab(&mut self, id: PaneId, pane: PaneState) -> usize {
         self.tabs.push(Tab::new(Tree::new(id, pane), id, self.next_number));
