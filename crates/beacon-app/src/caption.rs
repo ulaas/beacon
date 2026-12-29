@@ -104,7 +104,7 @@ mod windows {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed, WM_NCDESTROY, WM_NCHITTEST};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DefWindowProcW, GetClientRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed, RegisterWindowMessageW, WM_NCDESTROY, WM_NCHITTEST};
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use winit::window::{ResizeDirection, Window};
 
@@ -120,6 +120,12 @@ mod windows {
         if unsafe { SetWindowSubclass(hwnd, Some(hook), ID, data) } == 0 {
             drop(unsafe { Arc::from_raw(data as *const Mutex<Regions>) });
         }
+    }
+
+    /// The message a taskbar sends every window when it has started.
+    fn taskbar_created() -> u32 {
+        static MESSAGE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(windows_sys::w!("TaskbarCreated")) })
     }
 
     unsafe extern "system" fn hook(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _: usize, data: usize) -> LRESULT {
@@ -160,6 +166,15 @@ mod windows {
                 drop(unsafe { Arc::from_raw(data as *const Mutex<Regions>) });
                 unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
             }
+            // Kept from winit 0.30, which holds the window's state while it
+            // tells the taskbar whether to show the window, and waits for
+            // the answer. Any message that comes in meanwhile, such as a
+            // window manager's that moves the window, wants that state too,
+            // and the window waits for itself for good. Nothing is lost: a
+            // taskbar finds the windows that are there by itself, and
+            // Beacon hides none from it. (winit's next version lets go of
+            // the state first; this can go when Beacon is on it.)
+            _ if msg != 0 && msg == taskbar_created() => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
             _ => unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) },
         }
     }
@@ -193,6 +208,42 @@ mod tests {
         assert_eq!(r.hit(500.0, 698.0, size, false), Hit::Edge(ResizeDirection::South));
         assert_eq!(r.hit(500.0, 2.0, size, true), Hit::Caption, "a maximized window has no edges to drag");
         assert_eq!(r.hit(998.0, 300.0, size, true), Hit::Client);
+    }
+
+    /// A real window hears of a new taskbar while another program sends it
+    /// messages, as a window manager does that moves it. One that waits for
+    /// itself never answers, so it has a thread of its own. (Without a
+    /// taskbar to tell anything there is nothing to wait for, and this says
+    /// nothing.)
+    #[cfg(windows)]
+    #[test]
+    fn a_taskbar_that_starts_does_not_stop_the_window() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, RegisterWindowMessageW, SMTO_NORMAL, SendMessageTimeoutW, SendMessageW, WM_SETCURSOR};
+        use winit::platform::windows::{EventLoopBuilderExtWindows, WindowAttributesExtWindows};
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+        let (done, answered) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let event_loop = winit::event_loop::EventLoop::builder().with_any_thread(true).build().unwrap();
+            #[allow(deprecated)] // the loop is never run here
+            let window = event_loop.create_window(Window::default_attributes().with_visible(false).with_skip_taskbar(true)).unwrap();
+            let _regions = install(&window);
+            let RawWindowHandle::Win32(handle) = window.window_handle().unwrap().as_raw() else { unreachable!() };
+            let hwnd = handle.hwnd.get();
+            std::thread::spawn(move || {
+                // Any message winit looks at the window's state for.
+                while unsafe { IsWindow(hwnd as _) } != 0 {
+                    unsafe { SendMessageTimeoutW(hwnd as _, WM_SETCURSOR, 0, 0, SMTO_NORMAL, 100, std::ptr::null_mut()) };
+                }
+            });
+            let created = unsafe { RegisterWindowMessageW(windows_sys::w!("TaskbarCreated")) };
+            assert_ne!(created, 0);
+            for _ in 0..500 {
+                unsafe { SendMessageW(hwnd as _, created, 0, 0) };
+            }
+            done.send(()).unwrap();
+        });
+        answered.recv_timeout(std::time::Duration::from_secs(10)).expect("the window answers");
     }
 
     #[test]
