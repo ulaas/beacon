@@ -354,7 +354,7 @@ pub fn run(args: &[String], config: &crate::config::Config) -> i32 {
         return 2;
     };
     let dir = flag("--repo").map(PathBuf::from).or_else(|| std::env::current_dir().ok()).unwrap_or_default();
-    let pipe = flag("--pipe").unwrap_or_else(beacon_mux::default_pipe);
+    let pipe = flag("--pipe").unwrap_or_else(crate::ctl::pipe_here);
     let command = flag("--command").unwrap_or_else(|| config.agent.command.clone());
     match start(&pipe, &dir, name, flag("--base").as_deref(), &command) {
         Ok((pane, at, made)) => {

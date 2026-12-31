@@ -16,6 +16,14 @@
 //!                                       end a session's shells, and so the session. It
 //!                                       asks first; --yes answers for you, and is needed
 //!                                       where there is nobody to ask
+//!   beacon ctl watch                    how the sessions and panes are, now and each time
+//!                                       that changes: a line of JSON for each, with all
+//!                                       of them in it. It goes on until it is ended, and
+//!                                       waits where no daemon is running
+//!   beacon ctl focus <pane>             have the window that shows the pane go to it and
+//!                                       come forward; prints the window's process id. It
+//!                                       fails if no window shows the pane's session,
+//!                                       which `beacon --session <name>` then opens
 //!   beacon ctl kill <pane>              end a pane's shell
 //!   beacon ctl wait <pane> <text> [--timeout seconds]
 //!                                       wait until the pane shows the text, in its
@@ -23,8 +31,17 @@
 //!   beacon ctl wait <pane> --idle [--timeout seconds]
 //!                                       wait until the pane is not busy
 //!
+//! In JSON a pane has beside its status what its programs say of their
+//! work: `progress` (`state`: normal, unknown, paused or error; and
+//! `percent`), `message`, what it asked for attention with, and `exit`,
+//! the exit code of the last command where the shell tells it.
+//!
+//! A shell the daemon started finds its pane's id in `BEACON_PANE`, and
+//! in `BEACON_SESSION` the session it was started in.
+//!
 //! All take `--pipe <name>` to talk to a daemon other than the user's
-//! own. The exit code is 0 on success, 1 on failure, 2 on bad usage.
+//! own; in a shell a daemon started, that daemon is the one talked to
+//! (`BEACON_PIPE`). The exit code is 0 on success, 1 on failure, 2 on bad usage.
 //!
 //! What `send` types and `spawn` runs is taken as it stands from its
 //! first word on, flags and all: `beacon ctl spawn git log --json` runs
@@ -33,13 +50,86 @@
 
 use crate::mcp::{status_of, tail, wait_for, wait_limit};
 use beacon_mux::{Client, Launch};
-use std::io::{BufRead, ErrorKind, IsTerminal};
+use beacon_mux::{Event, PaneInfo, Shown};
+use std::io::{BufRead, ErrorKind, IsTerminal, Write};
 use std::sync::Arc;
+use std::time::Duration;
 
-const USAGE: &str = "usage: beacon ctl list [--json] | read <pane> [--lines N] | send <pane> [--enter] <text> | spawn [--session name] [command] | sessions [--json] | rename-session <name> <new> | end-session <name> [--yes] | kill <pane> | wait <pane> <text>|--idle [--timeout seconds]   (all: [--pipe name]; -- ends the flags)";
+const USAGE: &str = "usage: beacon ctl list [--json] | read <pane> [--lines N] | send <pane> [--enter] <text> | spawn [--session name] [command] | sessions [--json] | rename-session <name> <new> | end-session <name> [--yes] | watch | focus <pane> | kill <pane> | wait <pane> <text>|--idle [--timeout seconds]   (all: [--pipe name]; -- ends the flags)";
 
 /// The longest `wait` waits, in seconds, however long it is asked to.
 const MAX_WAIT: f64 = 30.0 * 24.0 * 3600.0;
+
+/// Where a shell finds the daemon that started it.
+pub const PIPE_ENV: &str = "BEACON_PIPE";
+
+/// The daemon to talk to when none is named: the one whose shell this
+/// runs in, else the user's own.
+pub fn pipe_here() -> String {
+    std::env::var(PIPE_ENV).ok().filter(|pipe| !pipe.is_empty()).unwrap_or_else(beacon_mux::default_pipe)
+}
+
+/// A pane as `list --json`, `watch` and the MCP server tell of it.
+pub fn pane_json(p: &PaneInfo) -> serde_json::Value {
+    let progress = p.activity.progress.map(|progress| {
+        let (state, percent) = progress.parts();
+        serde_json::json!({ "state": state, "percent": percent })
+    });
+    serde_json::json!({
+        "id": p.id, "cols": p.cols, "rows": p.rows, "status": p.status.name(), "title": p.title, "agent": p.label, "cwd": p.cwd, "session": p.session,
+        "about": p.about, "progress": progress, "message": p.activity.message, "exit": p.activity.exit,
+    })
+}
+
+/// A line of `watch`: all there is.
+fn state_line(sessions: &[Shown], panes: &[PaneInfo]) -> String {
+    let sessions: Vec<_> = sessions.iter().map(|s| serde_json::json!({ "name": s.name, "pids": s.pids })).collect();
+    serde_json::json!({ "sessions": sessions, "panes": panes.iter().map(pane_json).collect::<Vec<_>>() }).to_string()
+}
+
+/// `watch`: write a line for each state there is, until nobody reads
+/// them any more. A daemon that goes is waited for to come back, and
+/// none is started. Returns the exit code.
+fn watch(pipe: &str, out: &mut dyn Write) -> i32 {
+    let mut last = String::new();
+    let mut say = |line: String| {
+        if line == last {
+            return true;
+        }
+        let said = writeln!(out, "{line}").and_then(|()| out.flush()).is_ok();
+        last = line;
+        said
+    };
+    loop {
+        match Client::connect(pipe, None, Arc::new(|| {})) {
+            Ok(client) => {
+                client.watch();
+                loop {
+                    match client.wait(Duration::from_secs(3600)) {
+                        Some(Event::State { sessions, panes }) => {
+                            if !say(state_line(&sessions, &panes)) {
+                                return 0;
+                            }
+                        }
+                        Some(Event::Disconnected) => break,
+                        _ => {}
+                    }
+                }
+            }
+            // Trying again changes nothing about these.
+            Err(e) if matches!(e.kind(), ErrorKind::Unsupported | ErrorKind::PermissionDenied) => {
+                eprintln!("beacon: session daemon: {e}");
+                return 1;
+            }
+            Err(_) => {
+                if !say(state_line(&[], &[])) {
+                    return 0;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
 
 /// The words after `ctl`, told apart: the command and what it is given,
 /// and the flags with their values (empty for a flag that takes none).
@@ -116,7 +206,10 @@ pub fn run(args: &[String], shell: &str) -> i32 {
         return 2;
     };
     let pane = || words.get(1).and_then(|w| w.parse::<u64>().ok());
-    let pipe = flag("--pipe").unwrap_or_else(beacon_mux::default_pipe);
+    let pipe = flag("--pipe").unwrap_or_else(pipe_here);
+    if command == "watch" {
+        return watch(&pipe, &mut std::io::stdout());
+    }
 
     // Only `spawn` starts a daemon; everything else needs one running.
     let launch = (command == "spawn").then(|| std::env::current_exe().ok()).flatten().map(|program| Launch { program, args: vec!["--daemon".into(), "--pipe".into(), pipe.clone()] });
@@ -137,7 +230,7 @@ pub fn run(args: &[String], shell: &str) -> i32 {
             ("list", _) => {
                 let panes = client.list()?;
                 if has("--json") {
-                    let items: Vec<serde_json::Value> = panes.iter().map(|p| serde_json::json!({ "id": p.id, "cols": p.cols, "rows": p.rows, "status": p.status.name(), "title": p.title, "agent": p.label, "cwd": p.cwd, "session": p.session })).collect();
+                    let items: Vec<serde_json::Value> = panes.iter().map(pane_json).collect();
                     println!("{}", serde_json::Value::Array(items));
                 } else {
                     for p in panes {
@@ -167,7 +260,7 @@ pub fn run(args: &[String], shell: &str) -> i32 {
             ("sessions", _) => {
                 let sessions = client.sessions()?;
                 if has("--json") {
-                    let items: Vec<serde_json::Value> = sessions.iter().map(|s| serde_json::json!({ "name": s.name, "panes": s.panes, "windows": s.windows, "status": s.status.name(), "about": s.about, "idle": s.idle })).collect();
+                    let items: Vec<serde_json::Value> = sessions.iter().map(|s| serde_json::json!({ "name": s.name, "panes": s.panes, "windows": s.windows, "status": s.status.name(), "about": s.about, "idle": s.idle, "pids": s.pids })).collect();
                     println!("{}", serde_json::Value::Array(items));
                 } else {
                     for s in sessions {
@@ -188,6 +281,13 @@ pub fn run(args: &[String], shell: &str) -> i32 {
                 }
                 client.end_session(&words[1]);
                 client.sessions()?; // an answer after the request proves it was taken
+            }
+            ("focus", Some(pane)) => {
+                // Said by whoever is in front, or it does nothing.
+                crate::shell::allow_foreground();
+                for pid in client.focus(pane)? {
+                    println!("{pid}");
+                }
             }
             ("kill", Some(pane)) => {
                 status_of(&mut client, pane)?;
@@ -265,6 +365,19 @@ mod tests {
         assert_eq!(parsed("--pipe p wait 3 two words --timeout 5"), is("wait 3 two words", "--pipe=p --timeout=5"));
         assert_eq!(parsed("read 2 --lines 5 --json"), is("read 2", "--lines=5 --json="));
         assert_eq!(parsed("list --pipe"), is("list", ""), "a flag with its value missing says nothing");
+    }
+
+    #[test]
+    fn a_line_of_watch_has_all_there_is() {
+        use beacon_vt::status::{Activity, Progress};
+        let pane = PaneInfo { id: 3, session: "work".into(), activity: Activity { progress: Some(Progress::Percent(37)), message: "Which\u{11f}?".into(), exit: Some(2) }, ..Default::default() };
+        let line = state_line(&[Shown { name: "work".into(), pids: vec![7] }], &[pane, PaneInfo::default()]);
+        assert!(!line.contains('\n'));
+        let state: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(state["sessions"][0], serde_json::json!({ "name": "work", "pids": [7] }));
+        assert_eq!(state["panes"][0]["progress"], serde_json::json!({ "state": "normal", "percent": 37 }));
+        assert_eq!((&state["panes"][0]["message"], &state["panes"][0]["exit"]), (&"Which\u{11f}?".into(), &2.into()));
+        assert!(state["panes"][1]["progress"].is_null() && state["panes"][1]["exit"].is_null());
     }
 
     #[test]

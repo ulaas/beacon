@@ -2,7 +2,7 @@
 //! or a script) drives with plain calls and reads events from.
 
 use crate::os;
-use crate::protocol::{ClientMsg, MAX_FRAME, PaneId, PaneInfo, ServerMsg, SessionInfo, VERSION, read_frame, write_frame};
+use crate::protocol::{ClientMsg, MAX_FRAME, PaneId, PaneInfo, ServerMsg, SessionInfo, Shown, VERSION, read_frame, write_frame};
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
@@ -45,8 +45,9 @@ pub enum Event {
     /// client described it. An empty `tab` describes nothing: each pane
     /// is then a tab of its own.
     AddedTab { panes: Vec<PaneInfo>, tab: Vec<u8> },
-    /// A pane became idle, busy or waiting.
-    Status { pane: PaneId, status: beacon_vt::Status },
+    /// A pane became idle, busy or waiting, or its programs say
+    /// something else of their work.
+    Status { pane: PaneId, status: beacon_vt::Status, activity: beacon_vt::status::Activity },
     /// An answer to [`Client::sessions`] or [`Client::rename_session`].
     Sessions { req: u32, sessions: Vec<SessionInfo> },
     /// The session this window shows was given a new name.
@@ -55,6 +56,12 @@ pub enum Event {
     Raise,
     /// A shell wants the user in a session no window shows.
     Calling { session: String, what: String },
+    /// After [`Client::watch`]: every session and pane as they are now.
+    State { sessions: Vec<Shown>, panes: Vec<PaneInfo> },
+    /// Go to this pane of this window, and come forward.
+    Show { pane: PaneId },
+    /// An answer to [`Client::focus`].
+    Focused { req: u32, pids: Vec<u32> },
     /// The daemon went away; nothing more will arrive.
     Disconnected,
 }
@@ -260,17 +267,20 @@ impl Client {
                             ServerMsg::Panes { req, panes } => Event::Panes { req, panes },
                             ServerMsg::Added { pane, cols, rows, label, cwd } => Event::Added { pane, cols, rows, label, cwd },
                             ServerMsg::AddedTab { panes, tab } => Event::AddedTab { panes, tab },
-                            ServerMsg::Status { pane, status } => Event::Status { pane, status },
+                            ServerMsg::Status { pane, status, activity } => Event::Status { pane, status, activity },
                             ServerMsg::Sessions { req, sessions } => Event::Sessions { req, sessions },
                             ServerMsg::Renamed { name } => Event::Renamed { name },
                             ServerMsg::Raise => Event::Raise,
+                            ServerMsg::State { sessions, panes } => Event::State { sessions, panes },
+                            ServerMsg::Show { pane } => Event::Show { pane },
+                            ServerMsg::Focused { req, pids } => Event::Focused { req, pids },
                             ServerMsg::Calling { session, what } => Event::Calling { session, what },
                             ServerMsg::Hello { .. } | ServerMsg::Taken { .. } => continue,
                         };
                         // A window takes its events as they come, and is waited
                         // for. Another client may never look: news it did not
                         // ask for is dropped when it has no room, an answer is not.
-                        let asked = matches!(event, Event::Spawned { .. } | Event::SpawnFailed { .. } | Event::Text { .. } | Event::Panes { .. } | Event::Sessions { .. });
+                        let asked = matches!(event, Event::Spawned { .. } | Event::SpawnFailed { .. } | Event::Text { .. } | Event::Panes { .. } | Event::Sessions { .. } | Event::State { .. } | Event::Focused { .. });
                         if !deliver(&event_tx, event, !window && !asked).await {
                             break; // the Client was dropped
                         }
@@ -303,6 +313,9 @@ impl Client {
             });
         });
         let Greeting { panes, layout, pending_tabs, session, started } = hello_rx.recv().map_err(|_| io::Error::other("the connection thread ended early"))??;
+        if window {
+            let _ = out.send(ClientMsg::Window { pid: std::process::id() });
+        }
         Ok(Client { out, events, backlog: Default::default(), next_req: 1, window, panes, layout, pending_tabs, session, started_daemon: started })
     }
 
@@ -449,6 +462,23 @@ impl Client {
         self.send(ClientMsg::List { req });
         self.answer(req, |event| match event {
             Event::Panes { req: r, panes } if r == req => Ok(Ok(panes)),
+            other => Err(other),
+        })
+    }
+
+    /// Be told how the sessions and panes are, now and when that
+    /// changes, each time whole: see [`Event::State`].
+    pub fn watch(&self) {
+        self.send(ClientMsg::Watch);
+    }
+
+    /// Have the window that shows `pane` go to it and come forward; the
+    /// processes of the windows asked. Fails if no window shows it.
+    pub fn focus(&mut self, pane: PaneId) -> io::Result<Vec<u32>> {
+        let req = self.request();
+        self.send(ClientMsg::Focus { req, pane });
+        self.answer(req, |event| match event {
+            Event::Focused { req: r, pids } if r == req => Ok(Ok(pids)),
             other => Err(other),
         })
     }

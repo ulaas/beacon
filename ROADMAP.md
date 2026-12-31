@@ -37,7 +37,7 @@ Version 1.0.1, December 2026.
 - Bell as a flash or a sound, cursor blink, padding.
 
 ### Sessions
-- A daemon keeps shells alive when a window closes (protocol version 8).
+- A daemon keeps shells alive when a window closes (protocol version 10).
 - Each window is on a session of its own; sessions are listed, switched,
   renamed and ended from the title bar or the palette, with a question
   before one is ended. The list says of each what its shells run and
@@ -56,6 +56,16 @@ Version 1.0.1, December 2026.
 - Layouts in the config file (`[[layout]]`): a session that starts with
   tabs of its own, each in its directory with its command. Settings has
   a Sessions page where they are made and changed.
+- Each shell the daemon starts finds its pane in `BEACON_PANE` and its
+  session in `BEACON_SESSION`, and `beacon ctl` in it talks to that daemon.
+- A pane tells beside its status how far its program is (OSC 9;4), what
+  it asked for attention with, and the exit code of its last command.
+- `beacon ctl watch` tells how the sessions and panes are, a line of JSON
+  each time that changes, with the processes of the windows that show
+  each session; `beacon ctl focus` has the window that shows a pane go to
+  it. Neither keeps the daemon running.
+- PowerShell and cmd count as busy from the line entered at a prompt to
+  the next prompt; they were taken for idle however long a command ran.
 - After an upgrade, a window says when an earlier version's daemon still
   holds shells, and the palette or `beacon --end-sessions` ends them.
 
@@ -148,6 +158,26 @@ Version 1.0.1, December 2026.
   and resizing a window whose shell marks them; the settings window,
   above all on Windows, where it has not been run at all.
 
+### With gevrek
+
+Decided on 2027-01-01. Beacon owns the shells, their sessions and what is
+in them; gevrek, the window manager, owns the windows and shows what wants
+the user. What gevrek needs it takes from `beacon ctl` and its JSON, which
+serve any other program as well. The numbers are those of section 2f of
+gevrek's roadmap.
+
+- 1.1 to 1.3 (panes that know themselves, a richer status, `beacon ctl
+  watch` and `focus`) are done: see Sessions, above. Left of them: the
+  window itself shows nothing yet of progress and exit codes.
+- 2.4 A vi mode: a cursor moved by keys through the scrollback, to select,
+  search and copy.
+- 4.1 Sessions brought back after a restart of the computer: tabs, splits,
+  directories and names, with new shells in them.
+- 4.2 Running shells kept through an update of Beacon.
+- 4.3 The session daemon on by default, once 4.1 and 4.2 hold.
+- 5.3 Sessions of another machine, over SSH.
+- 5.4 A single pane in a window of its own, for a window manager to tile.
+
 ## Later
 
 - Code signing on Windows, so it does not ask before the first start
@@ -170,6 +200,10 @@ Version 1.0.1, December 2026.
 
 ## Known limits
 
+- cmd does not tell the exit codes of its commands: its prompt has no
+  way to say them.
+- A line PowerShell or cmd asks more of (an unfinished block) counts as a
+  running command until the next prompt.
 - Links need Ctrl+Shift in programs that track the mouse.
 - cmd's own `PROMPT` is replaced while "Follow the shell's directory" is on.
 - A bash asked to be a login shell is started as one that is not, from

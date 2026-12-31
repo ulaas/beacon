@@ -785,7 +785,7 @@ impl Entry {
 /// Let another window of this program come to the front when it is
 /// asked to, which Windows only allows a background window if the one
 /// in front says so.
-fn allow_foreground() {
+pub(crate) fn allow_foreground() {
     #[cfg(windows)]
     // SAFETY: a plain system call; it fails harmlessly when this
     // process is not the one in front.
@@ -1797,6 +1797,12 @@ impl Shell {
                 self.raise = true;
                 continue;
             }
+            // Another program asked for one of this window's panes.
+            if let Event::Show { pane } = &event {
+                self.go_to_pane(*pane);
+                self.raise = true;
+                continue;
+            }
             // A shell wants the user in a session nobody is looking at.
             if let Event::Calling { session, what } = &event {
                 if !self.calling.contains(session) {
@@ -2164,6 +2170,19 @@ impl Shell {
             tab.focus = id;
             self.pane_rect = tab.tree.rect_of(id).unwrap_or_default();
         }
+    }
+
+    /// Show the tab with the daemon's pane `id` and focus the pane.
+    /// Returns whether this window has it.
+    fn go_to_pane(&mut self, id: u64) -> bool {
+        let found = self.tabs.iter().enumerate().find_map(|(i, tab)| tab.tree.leaves().iter().find(|(_, _, pane)| pane.session.remote_id() == Some(id)).map(|(pane, _, _)| (i, *pane)));
+        let Some((index, pane)) = found else { return false };
+        self.select(index);
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.zoomed &= tab.focus == pane; // a pane filling the tab would hide it
+        }
+        self.set_focus(pane);
+        true
     }
 
     /// Focus the pane under the pointer; returns the previously focused
@@ -5074,6 +5093,45 @@ mod tests {
             shell.new_tab(None);
         }
         shell
+    }
+
+    #[test]
+    fn a_window_asked_for_a_pane_goes_to_it() {
+        use std::time::{Duration, Instant};
+        let pipe = crate::testing::pipe("shell-focus");
+        let daemon = {
+            let pipe = pipe.clone();
+            std::thread::spawn(move || beacon_mux::daemon::run(&pipe))
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !beacon_mux::listening(&pipe) {
+            assert!(Instant::now() < deadline, "no daemon");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Two tabs, the first with two panes; the second tab is in view.
+        let mut shell = window(&pipe, "work");
+        let asked = shell.tabs[0].session().and_then(|s| s.remote_id()).unwrap();
+        shell.split(crate::panes::Dir::Right);
+        shell.new_tab(None);
+        assert_eq!(shell.active, 1);
+        assert_ne!(shell.tabs[0].session().and_then(|s| s.remote_id()), Some(asked), "the new half has the focus");
+        shell.tabs[0].zoomed = true;
+
+        let mut script = beacon_mux::Client::connect(&pipe, None, std::sync::Arc::new(|| {})).unwrap();
+        assert_eq!(script.focus(asked).unwrap(), [std::process::id()]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !shell.take_raise() {
+            assert!(Instant::now() < deadline, "the window did not come forward");
+            shell.pump();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!((shell.active, shell.tabs[0].session().and_then(|s| s.remote_id())), (0, Some(asked)));
+        assert!(!shell.tabs[0].zoomed, "the other half no longer hides it");
+
+        drop(shell);
+        script.end_session("work");
+        drop(script);
+        daemon.join().unwrap().unwrap();
     }
 
     #[test]

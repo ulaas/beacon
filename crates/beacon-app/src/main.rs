@@ -1974,6 +1974,12 @@ fn main() {
     if let Some(file) = explicit_config(&args) {
         unsafe { std::env::set_var(CONFIG_ENV, std::fs::canonicalize(&file).unwrap_or(file)) };
     }
+    // A window opened from a pane is not in it, and neither is what runs
+    // in the window's own shells.
+    for name in ["BEACON_PANE", "BEACON_SESSION", ctl::PIPE_ENV] {
+        // SAFETY: as above, no thread has been started yet.
+        unsafe { std::env::remove_var(name) };
+    }
     let pair = |s: String, sep: char| s.split_once(sep).map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()));
     if args.iter().any(|a| a == "--config-path") {
         match Config::default_path() {
