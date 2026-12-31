@@ -1136,6 +1136,19 @@ impl ApplicationHandler<()> for App {
         self.sync_settings(el);
     }
 
+    /// Beacon ends, however it was asked to. Its windows are hidden first:
+    /// what they show is gone as soon as the surfaces are, but the windows
+    /// themselves last until the process ends, which can take a good part
+    /// of a second. A window manager took such a window for one that is
+    /// there, and kept its border around nothing.
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        let Some(g) = &self.gfx else { return };
+        if let Some(settings) = &g.settings {
+            settings.window.set_visible(false);
+        }
+        g.window.set_visible(false);
+    }
+
     fn new_events(&mut self, _: &ActiveEventLoop, _: winit::event::StartCause) {
         watchdog::busy();
     }
