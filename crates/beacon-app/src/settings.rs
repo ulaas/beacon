@@ -1759,7 +1759,7 @@ impl Settings {
 
         rows.push(Self::heading("Effects", cx));
         let control = self.toggle(Toggle::Shader, cx);
-        rows.push(self.item("Shader effect", "Press F12 to toggle the effect", control, Some(Slot::Toggle(Toggle::Shader)), cx));
+        rows.push(self.item("Shader effect", "Press Ctrl+F12 to toggle the effect", control, Some(Slot::Toggle(Toggle::Shader)), cx));
         // Three of them, each applied to what the one before it draws.
         for (n, (label, unset)) in [("Shader", "An effect that comes with Beacon, or a GLSL file of your own"), ("Second shader", "Another, applied on top of the first"), ("Third shader", "And one more, applied on top of those")].into_iter().enumerate() {
             if n > 0 && !self.full_page() {

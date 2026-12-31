@@ -175,7 +175,7 @@ check = true
 #   new-tab           ctrl+shift+t      paste             ctrl+v, ctrl+shift+v, shift+insert
 #   next-tab          ctrl+tab          scroll-page-up    shift+pageup
 #   previous-tab      ctrl+shift+tab    scroll-page-down  shift+pagedown
-#   split-right       ctrl+shift+e      toggle-shader     f12
+#   split-right       ctrl+shift+e      toggle-shader     ctrl+f12
 #   split-down        ctrl+shift+o      focus-left        alt+left
 #   close-pane        ctrl+shift+w      focus-right       alt+right
 #   close-tab         (none)            focus-up          alt+up

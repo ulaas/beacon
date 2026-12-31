@@ -172,7 +172,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("ctrl+shift+pageup", "previous-prompt"),
     ("ctrl+shift+pagedown", "next-prompt"),
     ("f11", "focus-mode"),
-    ("f12", "toggle-shader"),
+    ("ctrl+f12", "toggle-shader"),
     ("ctrl+comma", "settings"),
     ("ctrl+shift+a", "new-agent"),
     ("ctrl+shift+r", "review-agents"),
@@ -379,7 +379,7 @@ mod tests {
         assert!(!all.iter().any(|b| b.label == "Alt+Left"));
         let added = all.iter().find(|b| b.label == "Ctrl+Alt+T").unwrap();
         assert_eq!((added.chord.as_str(), added.action), ("Ctrl + Alt+T", Action::NewTab), "spelled as the file spells it");
-        assert_eq!(all.iter().find(|b| b.label == "F12").unwrap().chord, "f12");
+        assert_eq!(all.iter().find(|b| b.label == "Ctrl+F12").unwrap().chord, "ctrl+f12");
     }
 
     #[test]
