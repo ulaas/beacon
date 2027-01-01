@@ -138,6 +138,7 @@ const ACTIONS: &[(&str, Action)] = &[
     ("detach", Action::Detach),
     ("move-tab", Action::MoveTab),
     ("pane-window", Action::PaneWindow),
+    ("machine-sessions", Action::Machine),
     ("rename-tab", Action::RenameTab),
     ("tab-list", Action::TabList),
     ("vertical-tabs", Action::VerticalTabs),

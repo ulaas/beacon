@@ -41,7 +41,9 @@
 //!
 //! All take `--pipe <name>` to talk to a daemon other than the user's
 //! own; in a shell a daemon started, that daemon is the one talked to
-//! (`BEACON_PIPE`). The exit code is 0 on success, 1 on failure, 2 on bad usage.
+//! (`BEACON_PIPE`). With `--host <machine>` it is the one of another
+//! machine, over SSH; `watch` then looks for a machine that went away
+//! every ten seconds. The exit code is 0 on success, 1 on failure, 2 on bad usage.
 //!
 //! What `send` types and `spawn` runs is taken as it stands from its
 //! first word on, flags and all: `beacon ctl spawn git log --json` runs
@@ -55,7 +57,7 @@ use std::io::{BufRead, ErrorKind, IsTerminal, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
-const USAGE: &str = "usage: beacon ctl list [--json] | read <pane> [--lines N] | send <pane> [--enter] <text> | spawn [--session name] [command] | sessions [--json] | rename-session <name> <new> | end-session <name> [--yes] | watch | focus <pane> | kill <pane> | wait <pane> <text>|--idle [--timeout seconds]   (all: [--pipe name]; -- ends the flags)";
+const USAGE: &str = "usage: beacon ctl list [--json] | read <pane> [--lines N] | send <pane> [--enter] <text> | spawn [--session name] [command] | sessions [--json] | rename-session <name> <new> | end-session <name> [--yes] | watch | focus <pane> | kill <pane> | wait <pane> <text>|--idle [--timeout seconds]   (all: [--pipe name | --host machine]; -- ends the flags)";
 
 /// The longest `wait` waits, in seconds, however long it is asked to.
 const MAX_WAIT: f64 = 30.0 * 24.0 * 3600.0;
@@ -129,7 +131,7 @@ fn watch(pipe: &str, out: &mut dyn Write) -> i32 {
                 }
             }
         }
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(Duration::from_secs(if beacon_mux::machine_of(pipe).is_some() { 10 } else { 1 }));
     }
 }
 
@@ -158,7 +160,7 @@ fn parse(args: &[String]) -> (Vec<String>, Vec<(String, String)>) {
         } else if arg == "--" {
             words.extend(args[i + 1..].iter().cloned());
             break;
-        } else if matches!(arg, "--pipe" | "--lines" | "--timeout" | "--session") {
+        } else if matches!(arg, "--pipe" | "--host" | "--lines" | "--timeout" | "--session") {
             if let Some(value) = args.get(i + 1) {
                 flags.push((arg.to_string(), value.clone()));
             }
@@ -208,7 +210,16 @@ pub fn run(args: &[String], shell: &str) -> i32 {
         return 2;
     };
     let pane = || words.get(1).and_then(|w| w.parse::<u64>().ok());
-    let pipe = flag("--pipe").unwrap_or_else(pipe_here);
+    let pipe = match flag("--host") {
+        None => flag("--pipe").unwrap_or_else(pipe_here),
+        Some(host) => match beacon_mux::pipe_on(&host) {
+            Some(pipe) => pipe,
+            None => {
+                eprintln!("beacon: {host:?} is not the name of a machine");
+                return 2;
+            }
+        },
+    };
     if command == "watch" {
         return watch(&pipe, &mut std::io::stdout());
     }

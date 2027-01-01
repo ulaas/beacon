@@ -75,10 +75,22 @@ pub fn start(pane: PaneId, args: &[String]) -> Result<()> {
     if let Some(pipe) = crate::flag(args, "--pipe") {
         command.args(["--pipe", &pipe]);
     }
+    wait_apart(command)
+}
+
+fn wait_apart(mut command: std::process::Command) -> Result<()> {
     let mut window = command.stdin(std::process::Stdio::null()).spawn()?;
     // (Waited for, so that nothing of it stays behind on Linux.)
     std::thread::spawn(move || window.wait());
     Ok(())
+}
+
+/// Start a window for the sessions of the machine on `pipe`, from one
+/// that was started with `args`.
+pub fn start_on(pipe: &str, args: &[String]) -> Result<()> {
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command.args(without(args, &ITS_OWN)).args(["--pipe", pipe]);
+    wait_apart(command)
 }
 
 #[cfg(test)]

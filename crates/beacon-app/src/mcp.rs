@@ -284,7 +284,7 @@ impl Server {
 
 /// Run `beacon mcp`; `args` are the words after `mcp`. Returns the exit code.
 pub fn run(args: &[String], shell: &str, agent: &str) -> i32 {
-    let pipe = args.iter().position(|a| a == "--pipe").and_then(|i| args.get(i + 1)).cloned().unwrap_or_else(crate::ctl::pipe_here);
+    let pipe = crate::flag(args, "--pipe").unwrap_or_else(crate::ctl::pipe_here);
     let launch = std::env::current_exe().ok().map(|program| Launch { program, args: vec!["--daemon".into(), "--pipe".into(), pipe.clone()] });
     let mut server = Server::new(pipe, launch, shell.to_string(), agent.to_string());
     match server.serve(io::stdin().lock(), io::stdout().lock()) {

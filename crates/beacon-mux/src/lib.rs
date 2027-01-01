@@ -4,13 +4,15 @@
 //! and scrollback, where they were.
 //!
 //! The transport is a named pipe on Windows and a Unix socket elsewhere;
-//! either way its name is called the pipe.
+//! either way its name is called the pipe. That of another machine is
+//! reached over SSH, and called `ssh:<host>`.
 
 pub mod client;
 pub mod daemon;
 mod handover;
 mod kept;
 pub mod protocol;
+mod ssh;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -23,7 +25,8 @@ use windows as os;
 
 pub use client::{Client, Event, Launch, PaneHandle, hand_over};
 pub use handover::FORMAT as HANDOVER_FORMAT;
-pub use os::{default_pipe, listening};
+pub use os::default_pipe;
+pub use ssh::{bridge, listening, machine_of, pipe_on};
 
 /// The pipes of daemons of earlier versions of this program that still
 /// run. Their shells cannot be shown by this version: the two do not

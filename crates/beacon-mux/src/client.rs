@@ -3,11 +3,13 @@
 
 use crate::os;
 use crate::protocol::{ClientMsg, MAX_FRAME, PaneId, PaneInfo, ServerMsg, SessionInfo, Shown, VERSION, read_frame, write_frame};
+use crate::ssh;
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc as async_mpsc;
 
 /// How many events may wait to be taken with [`Client::poll`] and the
@@ -133,6 +135,9 @@ pub struct Client {
     pub lost: Vec<PaneInfo>,
     /// The session this connection shows as a window, or empty.
     pub session: String,
+    /// The command line of the shell of the machine the daemon is on,
+    /// when that is another one.
+    pub shell: Option<String>,
     /// Whether this connection had to start the daemon.
     pub started_daemon: bool,
 }
@@ -144,6 +149,7 @@ struct Greeting {
     pending_tabs: Vec<Vec<u8>>,
     lost: Vec<PaneInfo>,
     session: String,
+    shell: Option<String>,
     started: bool,
 }
 
@@ -163,7 +169,12 @@ async fn deliver(events: &mpsc::SyncSender<Event>, mut event: Event, spare: bool
     }
 }
 
-async fn open(pipe: &str, launch: Option<&Launch>) -> io::Result<(os::ClientStream, bool)> {
+/// What a connection runs over: a pipe, a socket, or an `ssh`.
+pub(crate) trait Line: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Line for T {}
+
+/// The daemon on `pipe`, on this machine.
+pub(crate) async fn open_here(pipe: &str, launch: Option<&Launch>) -> io::Result<(os::ClientStream, bool)> {
     let mut started = false;
     let mut missing = 0;
     let mut last = None;
@@ -259,12 +270,25 @@ impl Client {
         let (out, mut outbox) = async_mpsc::unbounded_channel::<ClientMsg>();
         let (event_tx, events) = mpsc::sync_channel(EVENTS_MAX);
         let (hello_tx, hello_rx) = mpsc::channel::<io::Result<Greeting>>();
-        let pipe = pipe.to_string();
+        let (pipe, at) = (pipe.to_string(), pipe.to_string());
         std::thread::spawn(move || {
             let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
             rt.block_on(async move {
+                let machine = ssh::machine_of(&pipe);
+                // The ssh it goes over, if it does: to be waited for.
+                let mut over = None;
                 let hello = async {
-                    let (stream, started) = open(&pipe, launch.as_ref()).await?;
+                    let (stream, started, shell): (Box<dyn Line>, _, _) = match machine {
+                        Some(machine) => {
+                            let ssh = ssh::connect(machine).await?;
+                            over = Some(ssh.child);
+                            (ssh.stream, false, Some(ssh.shell))
+                        }
+                        None => {
+                            let (stream, started) = open_here(&pipe, launch.as_ref()).await?;
+                            (Box::new(stream), started, None)
+                        }
+                    };
                     let (mut r, mut w) = tokio::io::split(stream);
                     // Something that took the connection and says nothing
                     // is not waited for without end.
@@ -283,7 +307,8 @@ impl Client {
                     });
                     let greeting = greeting.await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the session daemon did not answer the greeting"))??;
                     match greeting {
-                        ServerMsg::Hello { version, session, layout, pending_tabs, lost, panes } if version == VERSION => Ok((r, w, Greeting { panes, layout, pending_tabs, lost, session, started })),
+                        ServerMsg::Hello { version, session, layout, pending_tabs, lost, panes } if version == VERSION => Ok((r, w, Greeting { panes, layout, pending_tabs, lost, session, shell, started })),
+                        ServerMsg::Hello { version, .. } if let Some(machine) = machine => Err(io::Error::new(io::ErrorKind::Unsupported, format!("the sessions on {machine} are of another version of Beacon ({version}, and here {VERSION}); the two have to be the same"))),
                         ServerMsg::Hello { version, .. } => Err(io::Error::new(io::ErrorKind::Unsupported, format!("the running session daemon speaks version {version}, this program version {VERSION}; `beacon --end-sessions` ends it and its shells"))),
                         ServerMsg::Taken { session } => Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("session {session} is open in another window"))),
                         _ => Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected answer from the session daemon")),
@@ -348,7 +373,18 @@ impl Client {
                     false
                 };
                 let writer = async {
-                    while let Some(msg) = outbox.recv().await {
+                    let mut beat = tokio::time::interval(ssh::BEAT_EVERY);
+                    loop {
+                        let msg = tokio::select! {
+                            msg = outbox.recv() => msg,
+                            _ = beat.tick(), if machine.is_some() => {
+                                if write_frame(&mut w, (ssh::BEAT, Vec::new())).await.is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
+                        let Some(msg) = msg else { break };
                         let frame = msg.encode();
                         // The daemon would refuse it, and end the connection.
                         if frame.1.len() > MAX_FRAME {
@@ -363,26 +399,35 @@ impl Client {
                 // Either side ending ends the connection: the daemon going
                 // away, or the Client being dropped. What that one said
                 // last still goes out, whichever way its end is noticed.
-                let mut writer = std::pin::pin!(writer);
-                tokio::select! {
-                    dropped = reader => {
-                        if dropped {
-                            let _ = tokio::time::timeout(LAST_WORDS, writer).await;
+                {
+                    let mut writer = std::pin::pin!(writer);
+                    tokio::select! {
+                        dropped = reader => {
+                            if dropped {
+                                let _ = tokio::time::timeout(LAST_WORDS, writer).await;
+                            }
                         }
+                        _ = &mut writer => {}
                     }
-                    _ = &mut writer => {}
                 }
+                drop((r, w));
                 // Whichever it was, a Client still there is told.
                 if deliver(&event_tx, Event::Disconnected, false).await {
                     wake();
                 }
+                // It ends with its input; one that does not is ended.
+                if let Some(mut ssh) = over {
+                    let _ = tokio::time::timeout(LAST_WORDS, ssh.wait()).await;
+                }
             });
         });
-        let Greeting { panes, layout, pending_tabs, lost, session, started } = hello_rx.recv().map_err(|_| io::Error::other("the connection thread ended early"))??;
-        if window {
+        let elsewhere = ssh::machine_of(&at).is_some();
+        let Greeting { panes, layout, pending_tabs, lost, session, shell, started } = hello_rx.recv().map_err(|_| io::Error::other("the connection thread ended early"))??;
+        // (A process of this machine is none of another's.)
+        if window && !elsewhere {
             let _ = out.send(ClientMsg::Window { pid: std::process::id() });
         }
-        Ok(Client { out, events, backlog: Default::default(), next_req: 1, window, panes, layout, pending_tabs, lost, session, started_daemon: started })
+        Ok(Client { out, events, backlog: Default::default(), next_req: 1, window, panes, layout, pending_tabs, lost, session, shell, started_daemon: started })
     }
 
     fn send(&self, msg: ClientMsg) {

@@ -114,6 +114,16 @@ a window manager to place. What runs in it runs on. `beacon --pane <id>` does
 the same for any pane `beacon ctl list` tells of. To bring the pane back,
 choose **Move this tab to a session** in its window, which then closes.
 
+**Sessions of another machine**, in the command palette, asks for a machine
+as `ssh` knows it (`me@workshop`, or a name from your SSH config) and opens a
+window on the sessions there; `beacon --host workshop` does the same, with
+`--session <name>` for one of them. The shells run on that machine and stay
+there when the window closes or the connection breaks; the window goes on with
+them when the machine answers again. It needs Beacon of the same version on
+both, and a login without a password (a key or an agent). Agents and the
+review of their changes work on this computer only. `beacon ctl --host
+workshop list` scripts the sessions there.
+
 Drag a tab onto another tab to reorder them, and middle-click a tab to
 close it. Click the panel icon at the
 top left to move tabs into a sidebar. The active tab expands to show its

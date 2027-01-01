@@ -184,7 +184,11 @@ gevrek's roadmap.
   and before cannot do it. Not yet seen in a real update.
 - 4.3 (the session daemon on by default) is done. A window closed with
   nothing typed in it leaves no session behind.
-- 5.3 Sessions of another machine, over SSH.
+- 5.3 (sessions of another machine, over SSH) is done: `beacon --host
+  <machine>`, "Sessions of another machine" in the command palette, and
+  `beacon ctl --host`. Tried with a script in the place of `ssh`; not yet
+  over a network, nor with Windows on the far side, where its SSH server
+  may end the daemon with the connection.
 - 5.4 (a single pane in a window of its own, for a window manager to
   tile) is done: `beacon --pane <id>`, and "Move this pane to a window of
   its own" in the command palette.

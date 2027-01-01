@@ -287,6 +287,10 @@ pub enum Action {
     MoveTabNew,
     /// Give the focused pane a window of its own.
     PaneWindow,
+    /// Ask for a machine whose sessions to show in a window of their own,
+    /// and open that window.
+    Machine,
+    OpenMachine,
     /// Start the session the layout at this place in the config describes.
     StartLayout(usize),
     /// Go to a session where a shell is waiting for the user.
@@ -320,6 +324,11 @@ enum Job {
     Stuck(String, agent::Stuck, bool),
     /// What the check for a newer Beacon found; true when it was asked for.
     Checked(Result<Option<crate::update::Release>, String>, bool),
+    /// The sessions of the machine on this pipe can be shown, or why not.
+    Found(String, Option<String>),
+    /// The machine whose sessions this window shows answers again, or
+    /// why it never will.
+    Reached(Box<std::io::Result<beacon_mux::Client>>),
     /// The newer Beacon is in place, or why it is not.
     Updated(Result<crate::update::Next, String>),
 }
@@ -656,6 +665,22 @@ struct Find {
 /// Hand a web address, a file or a folder to the program the system
 /// opens such things with. Not through a command line: an address can
 /// hold anything.
+/// Have the daemon of an earlier version give its shells to this one's,
+/// unless a window of that version shows some of them.
+pub fn bring_earlier(pipe: &str, launch: &beacon_mux::Launch) {
+    if pipe != beacon_mux::default_pipe() || beacon_mux::listening(pipe) {
+        return;
+    }
+    for earlier in beacon_mux::willing_daemons() {
+        let mut resume = launch.clone();
+        resume.args.push("--resume".into());
+        match beacon_mux::hand_over(&earlier, &resume, pipe, false) {
+            Ok(()) => break,
+            Err(e) => eprintln!("beacon: the shells of an earlier version stay with it: {e}"),
+        }
+    }
+}
+
 fn open_with_system(what: impl AsRef<std::ffi::OsStr>) -> std::io::Result<()> {
     let mut command = if cfg!(windows) {
         let mut command = std::process::Command::new("rundll32.exe");
@@ -778,6 +803,8 @@ enum Mode {
     MoveTab,
     /// A name for a tab.
     RenameTab,
+    /// The machine to show sessions of.
+    Machine,
 }
 
 struct Entry {
@@ -915,6 +942,10 @@ pub struct Shell {
     mux: Option<beacon_mux::Client>,
     /// Where the daemon is and how to start it, once that is known.
     mux_at: Option<(String, beacon_mux::Launch)>,
+    /// What looks for a machine again ends when this does.
+    alive: std::sync::Arc<()>,
+    /// The pipe on another machine to open a window for.
+    machine_window: Option<String>,
     /// The session to ask the daemon for: a name, or one of its two asks.
     pub attach: String,
     /// The session this window shows; empty without the daemon.
@@ -1063,6 +1094,8 @@ impl Shell {
             notice_frame: Frame::default(),
             mux: None,
             mux_at: None,
+            alive: Default::default(),
+            machine_window: None,
             attach: beacon_mux::ATTACH_AUTO.into(),
             session_name: String::new(),
             sessions: Vec::new(),
@@ -1211,15 +1244,22 @@ impl Shell {
 
     /// Start a shell where the focused pane is, if that is known.
     fn spawn_pane(&mut self, cmd: Option<&str>) -> Option<(PaneId, PaneState)> {
-        let dir = self.pane_dir();
+        let dir = if self.machine().is_some() { self.dir_there() } else { self.pane_dir() };
         self.spawn_pane_in(cmd, dir.as_deref(), "")
     }
 
     /// Start a shell in the directory `cwd`, under the name `label`.
     fn spawn_pane_in(&mut self, cmd: Option<&str>, cwd: Option<&std::path::Path>, label: &str) -> Option<(PaneId, PaneState)> {
         let grid = self.tabs.get(self.active).and_then(|t| t.session()).map_or((80, 24), |s| s.grid);
-        let cmd = cmd.unwrap_or(&self.default_cmd);
-        let cmd = &if self.config.terminal.shell_integration { crate::integration::integrate(cmd) } else { cmd.to_string() };
+        if let Some(machine) = self.machine().filter(|_| self.mux.is_none()) {
+            let said = format!("There is no connection to {machine}, so no shell can be started there.");
+            self.notify(&said, true);
+            return None;
+        }
+        // Another machine has a shell of its own, and says how to start it.
+        let theirs = self.mux.as_ref().and_then(|mux| mux.shell.clone()).filter(|_| self.keep_shells);
+        let cmd = cmd.or(theirs.as_deref()).unwrap_or(&self.default_cmd);
+        let cmd = &if theirs.is_some() { cmd.to_string() } else if self.config.terminal.shell_integration { crate::integration::integrate(cmd) } else { cmd.to_string() };
         // Shells already in the daemon stay there when keeping is switched
         // off; only where new ones start changes.
         let session = match self.mux.as_mut().filter(|_| self.keep_shells) {
@@ -1250,18 +1290,7 @@ impl Shell {
     pub fn connect_sessions(&mut self, pipe: &str, launch: beacon_mux::Launch) {
         self.mux_at = Some((pipe.to_string(), launch.clone()));
         allow_foreground();
-        // The daemon of an earlier version gives its shells to this one's,
-        // unless a window of that version shows some of them.
-        if pipe == beacon_mux::default_pipe() && !beacon_mux::listening(pipe) {
-            for earlier in beacon_mux::willing_daemons() {
-                let mut resume = launch.clone();
-                resume.args.push("--resume".into());
-                match beacon_mux::hand_over(&earlier, &resume, pipe, false) {
-                    Ok(()) => break,
-                    Err(e) => eprintln!("beacon: the shells of an earlier version stay with it: {e}"),
-                }
-            }
-        }
+        bring_earlier(pipe, &launch);
         match beacon_mux::Client::connect_as(pipe, Some(launch.clone()), &self.attach, self.wake.clone()) {
             // The session asked for is on show: its window comes
             // forward, and this one starts a session of its own.
@@ -1283,6 +1312,12 @@ impl Shell {
                         self.notify("An earlier version of Beacon still has shells running, which this version cannot show.\nTo end them, choose \u{201c}End the earlier version\u{2019}s shells\u{201d} in the command palette.", false);
                     }
                 }
+            }
+            Err(e) if self.machine().is_some() => {
+                let said = format!("Could not show the sessions of {}: {e}\nThis window has a shell of this computer.", self.machine().unwrap_or_default());
+                eprintln!("beacon: {said}");
+                self.mux_at = None;
+                self.notify(&said, true);
             }
             Err(e) => {
                 eprintln!("beacon: session daemon: {e}");
@@ -1316,7 +1351,8 @@ impl Shell {
         let mut missing: Vec<String> = Vec::new();
         for gone in &lost {
             let dir = Some(std::path::Path::new(&gone.cwd)).filter(|dir| !dir.as_os_str().is_empty());
-            let there = dir.filter(|dir| dir.is_dir());
+            // (Of another machine's only that machine could say.)
+            let there = dir.filter(|dir| self.machine().is_some() || dir.is_dir());
             if dir.is_some() && there.is_none() && !missing.contains(&gone.cwd) {
                 missing.push(gone.cwd.clone());
             }
@@ -1396,6 +1432,88 @@ impl Shell {
 
     // ----------------------------------------------------------- sessions
 
+    /// The other machine whose sessions this window shows, if it does.
+    pub fn machine(&self) -> Option<&str> {
+        self.mux_at.as_ref().and_then(|(pipe, _)| beacon_mux::machine_of(pipe))
+    }
+
+    /// Say that `what` is only done with what is on this computer, when
+    /// the window shows another's sessions.
+    fn only_here(&mut self, what: &str) -> bool {
+        let Some(machine) = self.machine() else { return false };
+        let said = format!("{what} is for the repositories of this computer, and this window shows the sessions of {machine}.");
+        self.notify(&said, false);
+        true
+    }
+
+    /// Ask for a machine whose sessions to show.
+    pub fn prompt_machine(&mut self) {
+        self.close_settings_inside();
+        self.palette = Some(Palette { mode: Mode::Machine, ..Palette::default() });
+    }
+
+    /// See whether `machine` has sessions to show, and open a window for
+    /// them. It may take a while to answer, or not do so at all.
+    pub fn look_for(&mut self, machine: &str) {
+        let Some(pipe) = beacon_mux::pipe_on(machine) else { return self.notify(&format!("\u{201c}{}\u{201d} is not the name of a machine as ssh takes one.", machine.trim()), true) };
+        self.notify(&format!("Connecting to {}\u{2026}", machine.trim()), false);
+        self.job(move || {
+            let problem = beacon_mux::Client::connect(&pipe, None, std::sync::Arc::new(|| {})).err().map(|e| e.to_string());
+            Job::Found(pipe, problem)
+        });
+    }
+
+    /// The pipe on another machine to open a window for, once.
+    pub fn take_machine_window(&mut self) -> Option<String> {
+        self.machine_window.take()
+    }
+
+    /// The connection to the machine whose sessions this window shows is gone.
+    fn lost_machine(&mut self) {
+        let machine = self.machine().unwrap_or_default().to_string();
+        (self.mux, self.moving) = (None, None);
+        self.notify(&format!("The connection to {machine} was lost. Its shells run on there, and this window goes on with them when {machine} answers again."), true);
+        self.reach_again();
+    }
+
+    /// Look for the machine whose sessions this window shows until it
+    /// answers again, for as long as the window is there.
+    fn reach_again(&mut self) {
+        let Some((pipe, _)) = self.mux_at.clone() else { return };
+        let (session, wake, alive) = (self.session_name.clone(), self.wake.clone(), std::sync::Arc::downgrade(&self.alive));
+        self.job(move || {
+            let mut pause = 1;
+            loop {
+                let client = beacon_mux::Client::connect_as(&pipe, None, &session, wake.clone());
+                // (The session may count as shown by this very window
+                // until it is noticed there that its connection is gone.)
+                let over = match &client {
+                    Ok(_) => true,
+                    Err(e) => e.kind() == std::io::ErrorKind::Unsupported,
+                };
+                if over || alive.strong_count() == 0 {
+                    return Job::Reached(Box::new(client));
+                }
+                std::thread::sleep(std::time::Duration::from_secs(pause));
+                pause = (pause * 2).min(20);
+            }
+        });
+    }
+
+    /// What came of it.
+    fn reached(&mut self, client: std::io::Result<beacon_mux::Client>) {
+        let machine = self.machine().unwrap_or_default().to_string();
+        match client {
+            Ok(client) => {
+                let active = self.active;
+                self.show_session_of(client);
+                self.active = active.min(self.tabs.len().saturating_sub(1));
+                self.notify(&format!("Connected to {machine} again."), false);
+            }
+            Err(e) => self.notify(&format!("The sessions of {machine} cannot be shown any more: {e}"), true),
+        }
+    }
+
     /// The name of the session this window shows, if it shows one.
     pub fn session_name(&self) -> Option<&str> {
         self.persistent().then_some(self.session_name.as_str())
@@ -1413,6 +1531,11 @@ impl Shell {
             }
             Some(Err(e)) => {
                 self.notify(&format!("Could not list the sessions: {e}"), true);
+                false
+            }
+            None if self.machine().is_some() => {
+                let said = format!("There is no connection to {} at the moment.", self.machine().unwrap_or_default());
+                self.notify(&said, true);
                 false
             }
             None => {
@@ -1675,6 +1798,10 @@ impl Shell {
         if !self.persistent() {
             return false;
         }
+        // (Its directories and programs are this computer's.)
+        if self.machine().is_some() {
+            return false;
+        }
         let Some(layout) = self.config.layout.iter().find(|l| l.name == self.session_name).cloned() else { return false };
         let before = self.tabs.len();
         for tab in &layout.tabs {
@@ -1852,7 +1979,7 @@ impl Shell {
             all.push(Entry { dot: Some(s.status), label: s.name.clone(), hint, action: Action::AttachSession(i), detail, session: Some(i) });
         }
         all.push(Entry::new("New session", Action::NewSession));
-        for (i, layout) in self.config.layout.iter().enumerate().filter(|(_, l)| !l.name.is_empty() && !self.sessions.iter().any(|s| s.name == l.name)) {
+        for (i, layout) in self.config.layout.iter().enumerate().filter(|(_, l)| self.machine().is_none() && !l.name.is_empty() && !self.sessions.iter().any(|s| s.name == l.name)) {
             let tabs = if layout.tabs.len() == 1 { "1 tab".to_string() } else { format!("{} tabs", layout.tabs.len()) };
             all.push(Entry { detail: String::new(), session: None, dot: None, label: format!("Start {}", layout.name), hint: format!("layout  \u{b7}  {tabs}"), action: Action::StartLayout(i) });
         }
@@ -1892,6 +2019,14 @@ impl Shell {
             self.layout_stale |= !matches!(event, Event::Output { .. } | Event::Status { .. });
             if let Event::Moving { to } = &event {
                 self.moving = Some(to.clone());
+                continue;
+            }
+            // The shells of another machine run on there. What they showed
+            // last stays in view until it answers again.
+            if matches!(event, Event::Disconnected)
+                && self.machine().is_some()
+            {
+                self.lost_machine();
                 continue;
             }
             if matches!(event, Event::Disconnected)
@@ -3294,6 +3429,9 @@ impl Shell {
 
     /// Ask for the name of a new agent.
     pub fn prompt_agent(&mut self) {
+        if self.only_here("Starting an agent from here") {
+            return;
+        }
         self.close_settings_inside();
         self.palette = Some(Palette { mode: Mode::Agent, ..Palette::default() });
     }
@@ -3319,9 +3457,18 @@ impl Shell {
     /// it says, else where it was started. None when neither is known,
     /// or when the directory is no longer there.
     fn pane_dir(&self) -> Option<std::path::PathBuf> {
+        if self.machine().is_some() {
+            return None;
+        }
         let s = self.tabs.get(self.active)?.session()?;
         let said = s.term.pwd().and_then(|pwd| beacon_vt::directory_of(&pwd)).map(std::path::PathBuf::from).filter(|p| p.is_dir());
         said.or_else(|| (!s.cwd.is_empty()).then(|| std::path::PathBuf::from(&s.cwd)).filter(|p| p.is_dir()))
+    }
+
+    /// The directory of the focused pane on the machine its shell is on,
+    /// as that shell says it.
+    fn dir_there(&self) -> Option<std::path::PathBuf> {
+        self.current_directory().map(std::path::PathBuf::from)
     }
 
     /// The agents' panes in tab order: tab, pane, name and status.
@@ -3373,7 +3520,7 @@ impl Shell {
 
     /// Show what the agents have changed, or put the view away.
     pub fn toggle_review(&mut self) {
-        if self.review.take().is_some() {
+        if self.review.take().is_some() || self.only_here("Reviewing changes") {
             return;
         }
         self.palette = None;
@@ -3723,6 +3870,12 @@ impl Shell {
                 }
                 Job::Stuck(dir, stuck, started) => self.stuck(dir, stuck, started),
                 Job::Checked(found, asked) => self.checked(found, asked),
+                Job::Found(pipe, None) => self.machine_window = Some(pipe),
+                Job::Found(pipe, Some(problem)) => {
+                    let machine = beacon_mux::machine_of(&pipe).unwrap_or_default().to_string();
+                    self.notify(&format!("Could not show the sessions of {machine}: {problem}"), true);
+                }
+                Job::Reached(client) => self.reached(*client),
                 Job::Updated(done) => {
                     self.updating = false;
                     match done {
@@ -3896,6 +4049,7 @@ impl Shell {
             Mode::Agent => return one(format!("Start agent \u{201c}{name}\u{201d} in its own worktree"), Action::StartAgent),
             Mode::Rename => return one(format!("Rename session {} to \u{201c}{name}\u{201d}", self.renamed()), Action::ApplyRename),
             Mode::MoveTab => return self.move_entries(query),
+            Mode::Machine => return one(format!("Show the sessions of {name} in a new window"), Action::OpenMachine),
             Mode::RenameTab if name.is_empty() => return vec![Entry { detail: String::new(), session: None, dot: None, label: "Use the automatic name".into(), hint: "Enter".into(), action: Action::AutoTabName(self.naming) }],
             Mode::RenameTab => return one(format!("Name the tab \u{201c}{name}\u{201d}"), Action::ApplyTabName),
             Mode::Older => {
@@ -3975,6 +4129,7 @@ impl Shell {
             ("Go to the next prompt", Action::NextPrompt),
             ("Sessions\u{2026}", Action::Sessions),
             ("New session", Action::NewSession),
+            ("Sessions of another machine\u{2026}", Action::Machine),
             ("Rename session\u{2026}", Action::RenameSession),
             ("Rename tab\u{2026}", Action::RenameTab),
             (if self.sidebar { "Hide agents" } else { "Show agents" }, Action::ToggleSidebar),
@@ -4248,7 +4403,7 @@ impl Shell {
         let n = if vertical { 0 } else { self.tabs.len() };
         let gap = 4.0 * s;
         // The session's name, when there are sessions: a button to the list.
-        let session = self.session_name().filter(|_| wide >= 560.0).map(|name| name.chars().take(if wide < 640.0 { 0 } else if wide < 850.0 { 10 } else { 20 }).collect::<String>());
+        let session = self.session_name().filter(|_| wide >= 560.0).map(|name| self.machine().map_or(name.to_string(), |machine| format!("{machine}: {name}"))).map(|name| name.chars().take(if wide < 640.0 { 0 } else if wide < 850.0 { 10 } else { 20 }).collect::<String>());
         let chip_w = session.as_ref().map_or(0.0, |name| (48.0 + 7.5 * name.chars().count() as f32) * s);
         let (buttons_left, buttons_right) = SYSTEM_BUTTONS;
         let commands = wide >= 800.0;
@@ -4374,6 +4529,7 @@ impl Shell {
                     Mode::Update => "Update Beacon?",
                     Mode::MoveTab => "Move this tab to a session, or type a name for a new one",
                     Mode::RenameTab => "The tab\u{2019}s name; none for the automatic one",
+                    Mode::Machine => "A machine as ssh knows it, such as me@workshop",
                     Mode::Commands => "Search commands or shortcuts",
                 },
                 14.0 * s,
@@ -4466,6 +4622,7 @@ impl Shell {
                     Mode::Sessions | Mode::End(_) | Mode::Merge(_) | Mode::Remove(_) | Mode::Stuck(_) | Mode::Older | Mode::Update => "Nothing matches",
                     Mode::MoveTab => "Type a name to move the tab to a new session",
                     Mode::RenameTab => "Nothing matches",
+                    Mode::Machine => "Beacon has to be installed there too, in the same version",
                 },
                 13.0 * s,
                 t.text_dim,
@@ -5588,6 +5745,54 @@ mod tests {
         drop((shell, script));
         end(&pipe, daemon);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_window_waits_for_a_machine_that_went_away() {
+        use std::time::{Duration, Instant};
+        let pipe = crate::testing::pipe("machine");
+        let daemon = {
+            let pipe = pipe.clone();
+            std::thread::spawn(move || beacon_mux::daemon::run(&pipe))
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !beacon_mux::listening(&pipe) {
+            assert!(Instant::now() < deadline, "no daemon");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut shell = window(&pipe, "work");
+        shell.split(crate::panes::Dir::Right);
+        shell.save_layout();
+        // As if that daemon were another machine's (one ssh is never asked for).
+        shell.mux_at.as_mut().unwrap().0 = "ssh:-".into();
+        assert_eq!(shell.machine(), Some("-"));
+        shell.prompt_agent();
+        shell.toggle_review();
+        assert!(shell.palette.is_none() && !shell.reviewing(), "its files are not this computer's");
+        shell.notices.clear();
+        // The connection ends: the panes stay as they were, and there is
+        // no shell to be had until it is back.
+        let real = shell.mux.take().unwrap();
+        drop(real);
+        let (gone_tx, tabs) = (shell.jobs.0.clone(), shell.tabs.len());
+        shell.lost_machine();
+        assert_eq!((shell.tabs.len(), shell.tabs[0].tree.leaves().len(), shell.notices.len()), (tabs, 2, 1));
+        shell.new_tab(None);
+        assert_eq!((shell.tabs.len(), shell.notices.len()), (tabs, 2));
+        assert!(!shell.refresh_sessions());
+        let client = loop {
+            match beacon_mux::Client::connect_as(&pipe, None, "work", std::sync::Arc::new(|| {})) {
+                Ok(client) => break client,
+                Err(e) => assert!(Instant::now() < deadline, "{e}"),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        gone_tx.send(super::Job::Reached(Box::new(Ok(client)))).unwrap();
+        shell.pump();
+        assert_eq!((shell.session_name(), shell.tabs.len(), shell.tabs[0].tree.leaves().len()), (Some("work"), tabs, 2));
+        drop(shell);
+        beacon_mux::Client::connect(&pipe, None, std::sync::Arc::new(|| {})).unwrap().end_session("work");
+        daemon.join().unwrap().unwrap();
     }
 
     #[test]

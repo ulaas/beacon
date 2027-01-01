@@ -7,6 +7,9 @@
 //!
 //!   beacon --settings <page>       open the settings with the window, on that page (appearance, colours, ...)
 //!   beacon --session <name>        a window on the session of that name, made if there is none
+//!   beacon --host <machine>        a window on the sessions of another machine, over SSH: a host as
+//!     ssh takes it, with Beacon of the same version there. Also with --session, and for mcp and ctl
+//!   beacon --bridge [--pipe name] [--sessions dir]  the other end of that, on the machine
 //!   beacon --pane <id>             a window without bars for that pane alone, which leaves the
 //!     window that showed it; where it has one already, that one comes forward
 //!   beacon --profile <name>        a window with the settings of that profile (see profiles.rs)
@@ -210,6 +213,16 @@ fn daemon(config: &Config) -> Option<(String, beacon_mux::Launch)> {
             None
         }
     }
+}
+
+/// `args` with a machine named by `--host` as the pipe there.
+fn with_host(mut args: Vec<String>) -> Result<Vec<String>, String> {
+    while let Some(at) = args.iter().position(|a| a == "--host") {
+        let host = args.get(at + 1).cloned().unwrap_or_default();
+        let pipe = beacon_mux::pipe_on(&host).ok_or_else(|| format!("{host:?} is not the name of a machine"))?;
+        args.splice(at..(at + 2).min(args.len()), ["--pipe".to_string(), pipe]);
+    }
+    Ok(args)
 }
 
 fn open_tabs(shell: &mut Shell, config: &Config, launch: &launch::Launch) {
@@ -1057,6 +1070,12 @@ impl App {
                     }
                 }
             }
+            Action::Machine => g.shell.prompt_machine(),
+            Action::OpenMachine => {
+                if let Some(name) = typed {
+                    g.shell.look_for(&name);
+                }
+            }
             Action::StartLayout(n) => g.shell.start_layout(n),
             Action::GoWaiting => g.shell.go_waiting(),
             Action::RenameTab => g.shell.prompt_tab_name(None),
@@ -1281,6 +1300,12 @@ impl ApplicationHandler<()> for App {
             return;
         }
         // Another window asked for the session this one shows.
+        if let Some(pipe) = g.shell.take_machine_window() {
+            shell::allow_foreground();
+            if let Err(e) = pane_window::start_on(&pipe, &self.args) {
+                g.shell.notify(&format!("Could not open a window for the machine: {e}"), true);
+            }
+        }
         if g.shell.take_raise() {
             g.window.set_minimized(false);
             g.window.focus_window();
@@ -1918,6 +1943,11 @@ fn apply_flags(config: &mut Config, args: &[String]) {
         config.session.persist = s == "on";
     }
     config.session.pipe = get("--pipe");
+    // Another machine's shells are kept there and nowhere else.
+    if config.session.pipe.as_deref().is_some_and(|pipe| beacon_mux::machine_of(pipe).is_some()) {
+        over("session.persist", "--host");
+        config.session.persist = true;
+    }
     config.session.kept = get("--sessions").map(PathBuf::from);
     // Asking for a session by name asks for sessions.
     if let Some(name) = get("--session") {
@@ -1996,9 +2026,13 @@ fn take_login_path() {
 
 fn main() {
     #[cfg(windows)]
-    // SAFETY: a plain system call with no pointers; failing is fine.
-    unsafe {
-        windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS);
+    // (The bridge keeps the pipes it was given: started by a cmd, it
+    // would get that one's console in their place.)
+    if !std::env::args().any(|arg| arg == "--bridge") {
+        // SAFETY: a plain system call with no pointers; failing is fine.
+        unsafe {
+            windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS);
+        }
     }
     #[cfg(target_os = "macos")]
     take_login_path();
@@ -2023,6 +2057,25 @@ fn main() {
     if args.first().is_some_and(|a| a == "agent") {
         let config = Config::read(inherited_config(&args).as_deref()).unwrap_or_default();
         std::process::exit(agent::run(&args[1..], &config));
+    }
+    let args = with_host(args).unwrap_or_else(|e| {
+        eprintln!("beacon: {e}");
+        std::process::exit(2);
+    });
+    // A window on another machine reaches this one's sessions through this.
+    if args.iter().any(|a| a == "--bridge") {
+        let config = Config::read(inherited_config(&args).as_deref()).unwrap_or_default();
+        let shell = if config.terminal.shell_integration { integration::integrate(&config.shell) } else { config.shell };
+        let pipe = flag(&args, "--pipe").unwrap_or_else(beacon_mux::default_pipe);
+        let bridged = std::env::current_exe().and_then(|me| {
+            let launch = daemon_of(me, &pipe, flag(&args, "--sessions").map(PathBuf::from));
+            shell::bring_earlier(&pipe, &launch);
+            beacon_mux::bridge(&pipe, &launch, &shell)
+        });
+        if let Err(e) = &bridged {
+            eprintln!("beacon: {e}");
+        }
+        std::process::exit(if bridged.is_ok() { 0 } else { 255 });
     }
     // For agents: the same operations as tools, over standard input and output.
     if args.first().is_some_and(|a| a == "mcp") {
@@ -2056,7 +2109,7 @@ fn main() {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!("no session daemon is running"),
             // One that speaks another version cannot be asked: its process is ended.
-            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => other(&pipe, "another"),
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported && beacon_mux::machine_of(&pipe).is_none() => other(&pipe, "another"),
             Err(e) => eprintln!("beacon: session daemon: {e}"),
         }
         // Nor do sessions come back that no daemon has taken up yet.
@@ -2225,6 +2278,17 @@ fn main() {
 #[cfg(test)]
 mod reload_tests {
     use super::*;
+
+    #[test]
+    fn a_machine_is_a_pipe_of_its_own_and_keeps_its_shells() {
+        let args = |all: &[&str]| all.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let named = with_host(args(&["--host", "me@box", "--persist", "off"])).unwrap();
+        assert_eq!(named, args(&["--pipe", "ssh:me@box", "--persist", "off"]));
+        assert!(with_host(args(&["--host"])).is_err() && with_host(args(&["--host", "-x"])).is_err());
+        let mut config = Config::default();
+        apply_flags(&mut config, &named);
+        assert_eq!((config.session.pipe.as_deref(), config.session.persist), (Some("ssh:me@box"), true));
+    }
 
     #[test]
     fn flags_win_over_the_file_and_are_remembered() {

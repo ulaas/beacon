@@ -121,7 +121,8 @@ bell = "flash"
 # back to the session left last. The button with the session's name in the
 # title bar (Ctrl+Shift+S) lists the sessions, to go to one, start one,
 # rename one or end one. `beacon --session work` opens a window on
-# the session of that name.
+# the session of that name, and `beacon --host me@box` one on the sessions
+# of another machine, over SSH.
 #
 # A session is shown by one window: asking for one that another window
 # shows brings that window forward. Ctrl+Shift+] and Ctrl+Shift+[ go to
@@ -197,6 +198,7 @@ check = true
 #   move-tab          (none)            rename-tab        (none)
 #   tab-list          (none)            # searchable list of open tabs
 #   pane-window       (none)            # the pane gets a window of its own
+#   machine-sessions  (none)            # the sessions of another machine
 #   vertical-tabs     (none)            scroll-bottom     (none)
 #   copy-directory    (none)            vi-mode           ctrl+shift+space
 #   focus-mode        f11
