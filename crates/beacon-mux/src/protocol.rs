@@ -124,6 +124,13 @@ pub enum ClientMsg {
     Watch,
     /// Have the window that shows a pane go to it and come forward.
     Focus { req: u32, pane: PaneId },
+    /// Start `program` with `args` and give it every shell, to be the
+    /// daemon on the pipe `to` in this one's place: see `handover`. Not
+    /// while windows show sessions, unless with `force`; those are told
+    /// with [`ServerMsg::Moving`]. Answered with an Error, or with the
+    /// end of the connection. Needs no Hello before it. Other versions
+    /// send this, so neither it nor those two answers ever change.
+    HandOver { req: u32, force: bool, to: String, program: String, args: Vec<String> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -176,6 +183,9 @@ pub enum ServerMsg {
     Show { pane: PaneId },
     /// The answer to Focus: the processes of the windows that were asked.
     Focused { req: u32, pids: Vec<u32> },
+    /// To windows: another daemon is about to have the shells, on the
+    /// pipe `to`. When this one goes, look there.
+    Moving { to: String },
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -329,6 +339,17 @@ impl ClientMsg {
                 p.extend(pane.to_le_bytes());
                 27
             }
+            ClientMsg::HandOver { req, force, to, program, args } => {
+                p.extend(req.to_le_bytes());
+                p.push(*force as u8);
+                put_string(&mut p, to);
+                put_string(&mut p, program);
+                p.extend((args.len() as u32).to_le_bytes());
+                for arg in args {
+                    put_string(&mut p, arg);
+                }
+                28
+            }
             ClientMsg::Spawn { req, cols, rows, command, cwd, label, session } => {
                 p.extend(req.to_le_bytes());
                 p.extend(cols.to_le_bytes());
@@ -407,6 +428,7 @@ impl ClientMsg {
             25 => ClientMsg::Window { pid: r.u32()? },
             26 => ClientMsg::Watch,
             27 => ClientMsg::Focus { req: r.u32()?, pane: r.u64()? },
+            28 => ClientMsg::HandOver { req: r.u32()?, force: r.take(1)?[0] != 0, to: r.string()?, program: r.string()?, args: r.strings()? },
             2 => ClientMsg::Attach { pane: r.u64()? },
             3 => ClientMsg::Input { pane: r.u64()?, bytes: r.rest() },
             4 => ClientMsg::Resize { pane: r.u64()?, cols: r.u16()?, rows: r.u16()?, cell_w: r.u16()?, cell_h: r.u16()? },
@@ -469,6 +491,10 @@ impl ServerMsg {
                 p.extend(req.to_le_bytes());
                 put_numbers(&mut p, pids);
                 39
+            }
+            ServerMsg::Moving { to } => {
+                p.extend(to.as_bytes());
+                40
             }
             ServerMsg::Calling { session, what } => {
                 put_string(&mut p, session);
@@ -583,6 +609,7 @@ impl ServerMsg {
             }
             38 => ServerMsg::Show { pane: r.u64()? },
             39 => ServerMsg::Focused { req: r.u32()?, pids: r.numbers()? },
+            40 => ServerMsg::Moving { to: r.text()? },
             other => return Err(unknown(other)),
         })
     }
@@ -643,6 +670,7 @@ mod tests {
             ClientMsg::Window { pid: 4120 },
             ClientMsg::Watch,
             ClientMsg::Focus { req: 13, pane: 3 },
+            ClientMsg::HandOver { req: 14, force: true, to: "/run/beacon.sock".into(), program: "/opt/beacon".into(), args: vec!["--daemon".into(), String::new()] },
         ];
         for m in client {
             let (ty, p) = m.encode();
@@ -669,6 +697,7 @@ mod tests {
             ServerMsg::State { sessions: vec![Shown { name: "work".into(), pids: vec![4120] }, Shown::default()], panes: vec![PaneInfo { id: 2, about: "cargo in app".into(), activity: Activity { progress: Some(Progress::Failed(9)), message: String::new(), exit: Some(101) }, ..Default::default() }, PaneInfo { id: 3, activity: Activity { progress: Some(Progress::Percent(100)), ..Default::default() }, ..Default::default() }] },
             ServerMsg::State { sessions: vec![], panes: vec![] },
             ServerMsg::Show { pane: 2 },
+            ServerMsg::Moving { to: "/run/beacon.sock".into() },
             ServerMsg::Focused { req: 13, pids: vec![4120] },
             ServerMsg::Added { pane: 5, cols: 100, rows: 30, label: "fix-login".into(), cwd: r"C:\work".into() },
             ServerMsg::Added { pane: 5, cols: 100, rows: 30, label: String::new(), cwd: String::new() },

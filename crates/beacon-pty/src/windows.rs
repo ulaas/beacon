@@ -10,24 +10,27 @@ use std::{
     io, mem,
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
-        io::FromRawHandle,
+        io::{AsRawHandle, FromRawHandle},
     },
     ptr,
     sync::OnceLock,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType},
     Security::{TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY},
     System::{
         Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
         Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole},
+        IO::CancelSynchronousIo,
+        Memory::{GetProcessHeap, HeapAlloc, HeapSize},
         Pipes::CreatePipe,
         Threading::{
             CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
             EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, INFINITE,
             InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-            OpenProcessToken, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
+            OpenProcessToken, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, QueryFullProcessImageNameW, STARTF_USESTDHANDLES,
             STARTUPINFOEXW,
             TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
         },
@@ -63,6 +66,26 @@ pub struct Pty {
     reader: Option<File>,
     writer: Option<File>,
     born: Instant,
+    /// The handles of the reader and the writer, whoever has those.
+    ends: (HANDLE, HANDLE),
+}
+// SAFETY: a handle is a number, good on any thread.
+unsafe impl Send for Pty {}
+unsafe impl Sync for Pty {}
+
+/// What an `HPCON` points to, on the heap of the process. Windows does
+/// not document it, but it has been this in the published source (winconpty)
+/// for as long as there are pseudo-consoles; that the handles are
+/// of the kinds they should be is looked at before they are used.
+#[repr(C)]
+struct Console {
+    /// The pipe its host is told of a new size on, and by whose end it
+    /// learns that the console is closed.
+    signal: HANDLE,
+    /// Keeps the console there for programs to attach to.
+    reference: HANDLE,
+    /// Its host: conhost.exe, or OpenConsole.exe.
+    host: HANDLE,
 }
 
 /// How long a program may take to attach to its console.
@@ -242,12 +265,13 @@ impl Pty {
         }
         unsafe { CloseHandle(pi.hThread) };
 
+        let ends = (out_read.0, in_write.0);
         let reader = unsafe { File::from_raw_handle(out_read.0 as _) };
         let writer = unsafe { File::from_raw_handle(in_write.0 as _) };
         mem::forget(out_read);
         mem::forget(in_write);
 
-        Ok(Pty { hpc: Some(hpc), process: Handle(pi.hProcess), reader: Some(reader), writer: Some(writer), born: Instant::now() })
+        Ok(Pty { hpc: Some(hpc), process: Handle(pi.hProcess), reader: Some(reader), writer: Some(writer), born: Instant::now(), ends })
     }
 
     pub fn take_reader(&mut self) -> Option<Box<dyn io::Read + Send>> {
@@ -307,6 +331,85 @@ impl Pty {
             let copy = copy; // the whole of it, which closes the handle after
             unsafe { WaitForSingleObject(copy.0, INFINITE) };
         }))
+    }
+
+    pub fn handles(&self) -> io::Result<Vec<u64>> {
+        let unknown = || io::Error::new(io::ErrorKind::Unsupported, "this Windows keeps its pseudo-consoles in a way that is not known here");
+        let console = self.hpc.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "pty closed"))?.0 as *const Console;
+        if console.is_null() || !console.is_aligned() {
+            return Err(unknown());
+        }
+        // SAFETY: an open console's is memory of the heap, which is asked
+        // for its size before it is read.
+        let Console { signal, reference, host } = unsafe {
+            if HeapSize(GetProcessHeap(), 0, console.cast()) < mem::size_of::<Console>() || HeapSize(GetProcessHeap(), 0, console.cast()) == usize::MAX {
+                return Err(unknown());
+            }
+            console.read()
+        };
+        // SAFETY: each call fails for a handle of another kind.
+        let right = unsafe {
+            let mut name = [0u16; 1024];
+            let mut len = name.len() as u32;
+            let mut flags = 0;
+            QueryFullProcessImageNameW(host, 0, name.as_mut_ptr(), &mut len) != 0
+                && ["conhost.exe", "openconsole.exe"].iter().any(|program| String::from_utf16_lossy(&name[..len as usize]).to_lowercase().ends_with(program))
+                && GetFileType(signal) == FILE_TYPE_PIPE
+                && GetHandleInformation(reference, &mut flags) != 0
+        };
+        if !right {
+            return Err(unknown());
+        }
+        Ok([signal, reference, host, self.process.0, self.ends.0, self.ends.1].map(|handle| handle as usize as u64).to_vec())
+    }
+
+    /// # Safety
+    /// See [`crate::Pty::from_handles`].
+    pub unsafe fn from_handles(handles: &[u64]) -> io::Result<Self> {
+        let &[signal, reference, host, process, read, write] = handles else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not the handles of a pty"));
+        };
+        let of = |handle: u64| handle as usize as HANDLE;
+        // SAFETY: the calls look whether the handles are open; that they are
+        // ours alone is the caller's word. The console is put where
+        // ClosePseudoConsole expects it, which also frees it.
+        unsafe {
+            for handle in handles {
+                let mut flags = 0;
+                if GetHandleInformation(of(*handle), &mut flags) == 0 {
+                    return Err(last_err());
+                }
+            }
+            let console = HeapAlloc(GetProcessHeap(), 0, mem::size_of::<Console>()).cast::<Console>();
+            if console.is_null() {
+                return Err(io::Error::from(io::ErrorKind::OutOfMemory));
+            }
+            console.write(Console { signal: of(signal), reference: of(reference), host: of(host) });
+            // (Started long ago, for all that is known.)
+            let born = Instant::now().checked_sub(ATTACHING).unwrap_or_else(Instant::now);
+            let pty = Pty { hpc: Some(Hpc(console as HPCON)), process: Handle(of(process)), reader: Some(File::from_raw_handle(of(read) as _)), writer: Some(File::from_raw_handle(of(write) as _)), born, ends: (of(read), of(write)) };
+            pty.inherit(false)?;
+            Ok(pty)
+        }
+    }
+
+    pub fn inherit(&self, yes: bool) -> io::Result<()> {
+        for handle in self.handles()? {
+            // SAFETY: the handles are open.
+            if unsafe { SetHandleInformation(handle as usize as HANDLE, HANDLE_FLAG_INHERIT, if yes { HANDLE_FLAG_INHERIT } else { 0 }) } == 0 {
+                return Err(last_err());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn interrupt<T>(&mut self, thread: &std::thread::JoinHandle<T>) {
+        // SAFETY: the thread's handle is open for as long as it is borrowed.
+        unsafe { CancelSynchronousIo(thread.as_raw_handle() as HANDLE) };
+    }
+
+    pub fn read_on(&mut self, reader: Box<dyn io::Read + Send>) -> io::Result<Box<dyn io::Read + Send>> {
+        Ok(reader)
     }
 
     pub fn close(&mut self) {

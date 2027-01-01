@@ -91,6 +91,10 @@ fn read(path: &Path) -> Option<(Kept, SystemTime)> {
 }
 
 impl File {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// The file in `dir` of a daemon of protocol version `version`, and
     /// the sessions it is to begin with: its own, or where it has none
     /// those of the latest earlier version that runs no longer.

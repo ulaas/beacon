@@ -931,6 +931,8 @@ pub struct Shell {
     hue_drag: bool,
     /// Daemons of earlier versions that still run, by their pipes.
     older: Vec<String>,
+    /// The pipe of the daemon that is about to have this one's shells.
+    moving: Option<String>,
     /// A newer release, when a check found one.
     update: Option<crate::update::Release>,
     /// A check or an update is under way.
@@ -1064,6 +1066,7 @@ impl Shell {
             sessions: Vec::new(),
             renaming: String::new(),
             older: Vec::new(),
+            moving: None,
             update: None,
             updating: false,
             update_how: None,
@@ -1245,6 +1248,18 @@ impl Shell {
     pub fn connect_sessions(&mut self, pipe: &str, launch: beacon_mux::Launch) {
         self.mux_at = Some((pipe.to_string(), launch.clone()));
         allow_foreground();
+        // The daemon of an earlier version gives its shells to this one's,
+        // unless a window of that version shows some of them.
+        if pipe == beacon_mux::default_pipe() && !beacon_mux::listening(pipe) {
+            for earlier in beacon_mux::willing_daemons() {
+                let mut resume = launch.clone();
+                resume.args.push("--resume".into());
+                match beacon_mux::hand_over(&earlier, &resume, pipe, false) {
+                    Ok(()) => break,
+                    Err(e) => eprintln!("beacon: the shells of an earlier version stay with it: {e}"),
+                }
+            }
+        }
         match beacon_mux::Client::connect_as(pipe, Some(launch.clone()), &self.attach, self.wake.clone()) {
             // The session asked for is on show: its window comes
             // forward, and this one starts a session of its own.
@@ -1588,6 +1603,38 @@ impl Shell {
             Err(e) => return self.notify(&format!("Could not open the session: {e}"), true),
         };
         self.last_session = std::mem::take(&mut self.session_name);
+        self.show_session_of(client);
+    }
+
+    /// The daemon went, having said that another has its shells now: go
+    /// on there with the session this window shows. False if that one is
+    /// not to be had, or is no longer free.
+    fn follow_daemon(&mut self, to: &str) -> bool {
+        // It is asked for a little longer than it takes to come up. The
+        // window stands still meanwhile, and nothing typed is lost to it.
+        let began = std::time::Instant::now();
+        while began.elapsed() < std::time::Duration::from_secs(5) {
+            match beacon_mux::Client::connect_as(to, None, &self.session_name, self.wake.clone()) {
+                Ok(client) => {
+                    if let Some(at) = &mut self.mux_at {
+                        at.0 = to.to_string();
+                    }
+                    let active = self.active;
+                    self.show_session_of(client);
+                    self.active = active.min(self.tabs.len().saturating_sub(1));
+                    self.keep_shells = true;
+                    return true;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Unsupported => return false,
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(25)),
+            }
+        }
+        false
+    }
+
+    /// Show the session `client` is on, in place of the daemon's panes
+    /// this window has.
+    fn show_session_of(&mut self, client: beacon_mux::Client) {
         client.set_scrollback(self.config.terminal.scrollback);
         // Tabs with shells of this window's own stay; the rest belong to
         // the session being left, and letting go of them ends nothing.
@@ -1827,7 +1874,19 @@ impl Shell {
             };
             // Output and a new status leave the tabs and panes as they are.
             self.layout_stale |= !matches!(event, Event::Output { .. } | Event::Status { .. });
-            if matches!(event, Event::Disconnected) && self.mux.take().is_some() {
+            if let Event::Moving { to } = &event {
+                self.moving = Some(to.clone());
+                continue;
+            }
+            if matches!(event, Event::Disconnected)
+                && let Some(to) = self.moving.take()
+                && self.mux.take().is_some()
+                && self.follow_daemon(&to)
+            {
+                continue;
+            }
+            if matches!(event, Event::Disconnected) && self.keep_shells {
+                self.mux = None;
                 eprintln!("beacon: the session daemon went away");
                 self.keep_shells = false;
                 self.notify("The session daemon went away, and the shells it kept with it.\nShells started from now on end with this window.", true);
@@ -5448,6 +5507,44 @@ mod tests {
         drop((shell, script));
         end(&pipe, daemon);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_window_follows_its_shells_to_another_daemon() {
+        use std::time::{Duration, Instant};
+        // Two daemons of this process: the shells cannot go from one to
+        // the other here (tests/handover.rs has that), so each has its own.
+        let started = ["from", "to"].map(|name| {
+            let pipe = crate::testing::pipe(&format!("follow-{name}"));
+            let daemon = {
+                let pipe = pipe.clone();
+                std::thread::spawn(move || beacon_mux::daemon::run(&pipe))
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !beacon_mux::listening(&pipe) {
+                assert!(Instant::now() < deadline, "no daemon");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            (pipe, daemon)
+        });
+        let mut there = window(&started[1].0, "work");
+        there.split(crate::panes::Dir::Right);
+        there.save_layout();
+        drop(there);
+        let mut shell = window(&started[0].0, "work");
+        assert_eq!(shell.tabs[0].tree.leaves().len(), 1);
+        shell.mux = None;
+        assert!(shell.follow_daemon(&started[1].0));
+        assert_eq!((shell.session_name(), shell.tabs.len(), shell.tabs[0].tree.leaves().len()), (Some("work"), 1, 2));
+        assert_eq!(shell.mux_at.as_ref().unwrap().0, started[1].0, "other sessions are looked for there as well");
+        assert!(shell.notices.is_empty());
+        drop(shell);
+        for (pipe, daemon) in started {
+            let script = beacon_mux::Client::connect(&pipe, None, std::sync::Arc::new(|| {})).unwrap();
+            script.end_session("work");
+            drop(script);
+            daemon.join().unwrap().unwrap();
+        }
     }
 
     #[test]

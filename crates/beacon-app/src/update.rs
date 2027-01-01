@@ -640,10 +640,11 @@ pub fn take_failure() -> Option<String> {
 }
 
 /// `beacon --finish-update <msi> --sha256 <hex> --wait-pid <pid> --then
-/// <exe>`: wait for the window that asked to close, end the session
-/// daemon (the installer cannot replace a program that runs), run the
-/// installer with a progress bar and nothing to answer, and start Beacon
-/// again. What goes wrong is left for that Beacon to say: see
+/// <exe>`: wait for the window that asked to close, take the session
+/// daemon's shells into this helper (the installer cannot replace a
+/// program that runs), run the installer with a progress bar and nothing
+/// to answer, give the shells to the Beacon that is there then, and start
+/// it. What goes wrong is left for that Beacon to say: see
 /// [`take_failure`].
 pub fn finish(args: &[String]) -> i32 {
     let get = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
@@ -667,6 +668,11 @@ pub fn finish(args: &[String]) -> i32 {
     if let Err(why) = &done {
         failed(why);
     }
+    // The shells go from this helper to the program that was installed.
+    let pipe = beacon_mux::default_pipe();
+    if beacon_mux::listening(&pipe) {
+        let _ = std::process::Command::new(&then).arg("--take-over").arg(&pipe).status();
+    }
     let _ = std::process::Command::new(then).spawn();
     if done.is_ok() { 0 } else { 1 }
 }
@@ -680,8 +686,8 @@ fn msiexec() -> PathBuf {
     root.join("System32").join("msiexec.exe")
 }
 
-/// Check the installer once more, end the session daemon and run the
-/// installer. An error is what to tell the user.
+/// Check the installer once more, have the session daemon's shells out of
+/// its way and run it. An error is what to tell the user.
 #[cfg(windows)]
 fn run_installer(msi: &Path, sum: Option<&str>) -> Result<(), String> {
     use std::os::windows::fs::OpenOptionsExt;
@@ -692,9 +698,13 @@ fn run_installer(msi: &Path, sum: Option<&str>) -> Result<(), String> {
     if sum.is_none() || sha256_of(&mut held).ok().as_deref() != sum {
         return Err("Beacon was not updated: the downloaded installer is not the file that was checked, so it was not run.".into());
     }
-    // Only now, with a good installer in hand, do the shells kept running end.
+    // Only now, with a good installer in hand, are the shells kept running
+    // touched: this helper takes them, as they are. Where that cannot be
+    // they end, and their sessions come back with new ones.
     let pipe = beacon_mux::default_pipe();
     if beacon_mux::listening(&pipe)
+        && let Err(e) = std::env::current_exe().and_then(|me| crate::take_over(&pipe, me, &pipe, None))
+        && { eprintln!("beacon: {e}"); beacon_mux::listening(&pipe) }
         && let Err(e) = beacon_mux::end_daemon(&pipe)
     {
         return Err(format!("Beacon was not updated: the shells kept running could not be ended ({e}), so the installer was not run."));

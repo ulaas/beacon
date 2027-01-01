@@ -242,6 +242,54 @@ impl Pty {
         }
     }
 
+    /// The terminal, and the child's number.
+    pub fn handles(&self) -> io::Result<Vec<u64>> {
+        let Some(master) = &self.master else {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "pty closed"));
+        };
+        Ok(vec![master.as_raw_fd() as u64, self.pid as u64])
+    }
+
+    /// # Safety
+    /// See [`crate::Pty::from_handles`].
+    pub unsafe fn from_handles(handles: &[u64]) -> io::Result<Self> {
+        let &[master, pid] = handles else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not the handles of a pty"));
+        };
+        let (fd, pid) = (master as libc::c_int, pid as libc::pid_t);
+        // SAFETY: asked of a number that may be no descriptor at all; that
+        // it is ours alone is the caller's word.
+        let master = unsafe {
+            check(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC))?;
+            OwnedFd::from_raw_fd(fd)
+        };
+        let (closed, closing) = pipe()?;
+        let reader = Reader { master: File::from(master.try_clone()?), closed };
+        let writer = File::from(master.try_clone()?);
+        Ok(Pty { master: Some(master), closing: Some(closing), pid, exited: OnceLock::new(), reader: Some(reader), writer: Some(writer) })
+    }
+
+    pub fn inherit(&self, yes: bool) -> io::Result<()> {
+        let Some(master) = &self.master else { return Ok(()) };
+        // SAFETY: the descriptor is open.
+        check(unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFD, if yes { 0 } else { libc::FD_CLOEXEC }) }).map(drop)
+    }
+
+    /// The reader is told that the terminal closed, which it has not.
+    pub fn interrupt<T>(&mut self, _thread: &std::thread::JoinHandle<T>) {
+        self.closing = None;
+    }
+
+    pub fn read_on(&mut self, _reader: Box<dyn io::Read + Send>) -> io::Result<Box<dyn io::Read + Send>> {
+        let Some(master) = &self.master else {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "pty closed"));
+        };
+        let (closed, closing) = pipe()?;
+        let reader = Reader { master: File::from(master.try_clone()?), closed };
+        self.closing = Some(closing);
+        Ok(Box::new(reader))
+    }
+
     /// Nothing to watch with: here the reader sees the end of the
     /// stream when the child is gone.
     pub fn exit_watch(&self) -> Option<Box<dyn FnOnce() + Send>> {

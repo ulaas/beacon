@@ -64,9 +64,11 @@ const MAX_WAIT: f64 = 30.0 * 24.0 * 3600.0;
 pub const PIPE_ENV: &str = "BEACON_PIPE";
 
 /// The daemon to talk to when none is named: the one whose shell this
-/// runs in, else the user's own.
+/// runs in, else the user's own. That one is also where a shell went
+/// whose daemon gave it to a later version.
 pub fn pipe_here() -> String {
-    std::env::var(PIPE_ENV).ok().filter(|pipe| !pipe.is_empty()).unwrap_or_else(beacon_mux::default_pipe)
+    let own = beacon_mux::default_pipe();
+    std::env::var(PIPE_ENV).ok().filter(|pipe| !pipe.is_empty() && (beacon_mux::listening(pipe) || !beacon_mux::listening(&own))).unwrap_or(own)
 }
 
 /// A pane as `list --json`, `watch` and the MCP server tell of it.

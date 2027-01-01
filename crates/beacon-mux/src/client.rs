@@ -64,6 +64,9 @@ pub enum Event {
     Show { pane: PaneId },
     /// An answer to [`Client::focus`].
     Focused { req: u32, pids: Vec<u32> },
+    /// The daemon is about to go away, and another to have its shells,
+    /// on the pipe `to`.
+    Moving { to: String },
     /// The daemon went away; nothing more will arrive.
     Disconnected,
 }
@@ -192,6 +195,50 @@ async fn open(pipe: &str, launch: Option<&Launch>) -> io::Result<(os::ClientStre
     })
 }
 
+/// Have the daemon on `pipe` start `launch` and give it all its shells,
+/// to be the daemon on the pipe `to`, which may be the same: see
+/// [`crate::protocol::ClientMsg::HandOver`]. Returns once that one
+/// listens. On an error the shells are where they were.
+pub fn hand_over(pipe: &str, launch: &Launch, to: &str, force: bool) -> io::Result<()> {
+    let msg = ClientMsg::HandOver { req: 1, force, to: to.into(), program: launch.program.to_string_lossy().into_owned(), args: launch.args.clone() };
+    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+        let mut tries = 0;
+        let stream = loop {
+            match os::connect(pipe).await {
+                Ok(stream) => break stream,
+                // (With no instance of the pipe free for a moment.)
+                Err(e) if tries >= 40 || e.kind() == io::ErrorKind::PermissionDenied => return Err(e),
+                Err(_) => tries += 1,
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        let (mut r, mut w) = tokio::io::split(stream);
+        write_frame(&mut w, msg.encode()).await?;
+        let answer = tokio::time::timeout(Duration::from_secs(60), async {
+            while let Ok((ty, payload)) = read_frame(&mut r).await {
+                // News for everyone comes here too, in whatever version.
+                if let Ok(ServerMsg::Error { req: 1, message }) = ServerMsg::decode(ty, &payload) {
+                    return Err(io::Error::other(message));
+                }
+            }
+            Ok(())
+        });
+        answer.await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the session daemon did not answer"))??;
+        // It is gone, or its shells are another program's now, or it is
+        // one that does not know how to do this and hung up.
+        for n in 0..400 {
+            if os::listening(to) && (to != pipe || n > 2) {
+                return Ok(());
+            }
+            if to != pipe && n > 20 && os::listening(pipe) {
+                return Err(io::Error::new(io::ErrorKind::Unsupported, "the session daemon kept its shells"));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Err(io::Error::new(io::ErrorKind::TimedOut, "the new session daemon did not come up"))
+    })
+}
+
 impl Client {
     /// Connect to the daemon on `pipe`, starting it with `launch` if it
     /// is not running. `wake` is called, from another thread, whenever
@@ -281,6 +328,7 @@ impl Client {
                             ServerMsg::State { sessions, panes } => Event::State { sessions, panes },
                             ServerMsg::Show { pane } => Event::Show { pane },
                             ServerMsg::Focused { req, pids } => Event::Focused { req, pids },
+                            ServerMsg::Moving { to } => Event::Moving { to },
                             ServerMsg::Calling { session, what } => Event::Calling { session, what },
                             ServerMsg::Hello { .. } | ServerMsg::Taken { .. } => continue,
                         };

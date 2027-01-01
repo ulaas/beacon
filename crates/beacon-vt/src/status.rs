@@ -136,6 +136,18 @@ impl Tracker {
         Self::default()
     }
 
+    /// What it has found out so far, to go on from in another process:
+    /// whether the shell marks its prompts, whether a command runs, and
+    /// whether the user is wanted.
+    pub fn found(&self) -> (bool, bool, bool) {
+        (self.marks, self.running, self.attention)
+    }
+
+    /// One that goes on from what another has [`Tracker::found`].
+    pub fn going_on((marks, running, attention): (bool, bool, bool), activity: Activity) -> Self {
+        Tracker { marks, running, attention, activity, ..Self::default() }
+    }
+
     pub fn activity(&self) -> &Activity {
         &self.activity
     }

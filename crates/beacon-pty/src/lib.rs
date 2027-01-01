@@ -77,6 +77,42 @@ impl Pty {
         self.inner.exit_watch()
     }
 
+    /// The open handles this terminal is made of, for a process that is
+    /// to have it after this one: what it makes of them with
+    /// [`Pty::from_handles`] is the same terminal, with the same program
+    /// in it. Only while its reader and its writer are there. An error
+    /// where the system's are not as they are known to be.
+    pub fn handles(&self) -> io::Result<Vec<u64>> {
+        self.inner.handles()
+    }
+
+    /// The terminal another process had, from its [`Pty::handles`].
+    ///
+    /// # Safety
+    /// They have to be open in this process, inherited from that one, and
+    /// nothing else here may use them. On Unix this has to be that very
+    /// process, running another program.
+    pub unsafe fn from_handles(handles: &[u64]) -> io::Result<Self> {
+        Ok(Pty { inner: unsafe { imp::Pty::from_handles(handles)? } })
+    }
+
+    /// Whether a program this process starts is given the handles.
+    pub fn inherit(&self, yes: bool) -> io::Result<()> {
+        self.inner.inherit(yes)
+    }
+
+    /// Have a read of the output that waits on `thread` return, with an
+    /// error or with nothing. One that begins right after is not ended.
+    pub fn interrupt<T>(&mut self, thread: &std::thread::JoinHandle<T>) {
+        self.inner.interrupt(thread)
+    }
+
+    /// The output stream to go on with after [`Pty::interrupt`], from the
+    /// one there was.
+    pub fn read_on(&mut self, reader: Box<dyn io::Read + Send>) -> io::Result<Box<dyn io::Read + Send>> {
+        self.inner.read_on(reader)
+    }
+
     /// Close the pseudo-terminal. The reader then sees end of stream once
     /// remaining output is drained. Called automatically on drop.
     pub fn close(&mut self) {

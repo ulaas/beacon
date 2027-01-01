@@ -2,6 +2,8 @@
 //! they keep running when no window is open, and any number of clients
 //! can look at and type into them.
 
+use crate::client::Launch;
+use crate::handover;
 use crate::kept;
 use crate::os::{self, Listener};
 use crate::protocol::{ATTACH_AUTO, ATTACH_NEW, ClientMsg, MAX_FRAME, PaneId, PaneInfo, ServerMsg, SessionInfo, Shown, VERSION, read_frame, write_frame};
@@ -12,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{mpsc, oneshot};
 
@@ -121,8 +123,50 @@ impl Input {
     }
 }
 
+/// The thread that reads a pane's output. Told to stop, it returns what
+/// it read from.
+struct Reading {
+    stop: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<Box<dyn Read + Send>>,
+}
+
+impl Reading {
+    fn start(id: PaneId, mut reader: Box<dyn Read + Send>, events: mpsc::Sender<Event>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let thread = std::thread::spawn(move || {
+            let mut buf = vec![0u8; 64 * 1024];
+            // With the daemon behind, this waits, and then so does the
+            // program: output is not piled up faster than it is taken in.
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 || events.blocking_send(Event::Output(id, buf[..n].to_vec())).is_err() {
+                    break;
+                }
+                if stopped.load(Relaxed) {
+                    return reader;
+                }
+            }
+            if !stopped.load(Relaxed) {
+                let _ = events.blocking_send(Event::Closed(id));
+            }
+            reader
+        });
+        Reading { stop, thread }
+    }
+}
+
+/// Another program that is to have the shells, and who asked for it.
+struct Leaving {
+    client: ClientId,
+    req: u32,
+    force: bool,
+    to: String,
+    launch: Launch,
+}
+
 struct Pane {
     pty: Pty,
+    reading: Option<Reading>,
     input: Input,
     /// The authoritative terminal: present whether or not anyone watches.
     term: Terminal,
@@ -159,15 +203,22 @@ impl Pane {
     /// which is emptied first.
     fn replay(&self, pane: PaneId, again: bool) -> Vec<ServerMsg> {
         let mut bytes = if again { RESET.to_vec() } else { Vec::new() };
+        bytes.extend(self.screen());
+        let mut parts: Vec<Vec<u8>> = bytes.chunks(REPLAY_PART).map(<[u8]>::to_vec).collect();
+        let last = parts.pop().unwrap_or_default();
+        let (cols, rows) = self.size;
+        parts.into_iter().map(|bytes| ServerMsg::ReplayPart { pane, bytes }).chain([ServerMsg::Replay { pane, cols, rows, bytes: last }]).collect()
+    }
+
+    /// What rebuilds the pane in a fresh terminal of its size.
+    fn screen(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
         bytes.extend(self.term.format_state().unwrap_or_default());
         // The window title is not part of that state; send it along.
         if let Some(title) = self.term.title() {
             bytes.extend(format!("\x1b]2;{}\x07", title.replace(['\x07', '\x1b'], "")).into_bytes());
         }
-        let mut parts: Vec<Vec<u8>> = bytes.chunks(REPLAY_PART).map(<[u8]>::to_vec).collect();
-        let last = parts.pop().unwrap_or_default();
-        let (cols, rows) = self.size;
-        parts.into_iter().map(|bytes| ServerMsg::ReplayPart { pane, bytes }).chain([ServerMsg::Replay { pane, cols, rows, bytes: last }]).collect()
+        bytes
     }
 }
 
@@ -302,6 +353,7 @@ struct Daemon {
     /// Panes that were asked to end, and when one last ended unasked.
     asked: HashSet<PaneId>,
     unasked: Option<Instant>,
+    leaving: Option<Leaving>,
 }
 
 impl Daemon {
@@ -491,24 +543,13 @@ impl Daemon {
             cols,
             rows,
         })?;
-        let mut reader = pty.take_reader().ok_or_else(|| io::Error::other("no pty reader"))?;
+        let reader = pty.take_reader().ok_or_else(|| io::Error::other("no pty reader"))?;
         let input = Input::new(pty.take_writer().ok_or_else(|| io::Error::other("no pty writer"))?);
         let mut term = Terminal::new(cols, rows).map_err(io::Error::other)?;
         term.set_scrollback(self.scrollback);
         self.next_pane += 1;
-        let events = self.events.clone();
-        std::thread::spawn(move || {
-            let mut buf = vec![0u8; 64 * 1024];
-            // With the daemon behind, this waits, and then so does the
-            // program: output is not piled up faster than it is taken in.
-            while let Ok(n) = reader.read(&mut buf) {
-                if n == 0 || events.blocking_send(Event::Output(id, buf[..n].to_vec())).is_err() {
-                    break;
-                }
-            }
-            let _ = events.blocking_send(Event::Closed(id));
-        });
-        self.panes.insert(id, Pane { pty, input, term, size: (cols, rows), watchers: Vec::new(), lagging: Vec::new(), tracker: Tracker::new(), status: Status::Idle, activity: Activity::default(), label, cwd, session, wrote: Instant::now() });
+        let reading = Some(Reading::start(id, reader, self.events.clone()));
+        self.panes.insert(id, Pane { pty, reading, input, term, size: (cols, rows), watchers: Vec::new(), lagging: Vec::new(), tracker: Tracker::new(), status: Status::Idle, activity: Activity::default(), label, cwd, session, wrote: Instant::now() });
         Ok(id)
     }
 
@@ -651,6 +692,9 @@ impl Daemon {
                     },
                 };
                 self.send(client, answer);
+            }
+            ClientMsg::HandOver { req, force, to, program, args } => {
+                self.leaving = Some(Leaving { client, req, force, to, launch: Launch { program: program.into(), args } });
             }
             ClientMsg::Scrollback { lines } => {
                 self.scrollback = lines as usize;
@@ -839,6 +883,147 @@ impl Daemon {
     }
 }
 
+/// Stop reading what the shells write, with all that was read taken in.
+/// False if that could not be done; some are then still read.
+async fn stop_reading(d: &mut Daemon, inbox: &mut mpsc::Receiver<Event>) -> bool {
+    let began = Instant::now();
+    loop {
+        while let Ok(event) = inbox.try_recv() {
+            d.event(event);
+        }
+        let mut going = false;
+        for p in d.panes.values_mut() {
+            if let Some(reading) = p.reading.as_ref().filter(|reading| !reading.thread.is_finished()) {
+                reading.stop.store(true, Relaxed);
+                p.pty.interrupt(&reading.thread);
+                going = true;
+            }
+        }
+        if !going {
+            break;
+        }
+        if began.elapsed() > Duration::from_secs(5) {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    while let Ok(event) = inbox.try_recv() {
+        d.event(event);
+    }
+    true
+}
+
+/// Read on where [`stop_reading`] stopped.
+fn read_on(d: &mut Daemon) {
+    for (id, p) in &mut d.panes {
+        // One that is still at it only has to forget that it was to stop.
+        if let Some(reading) = p.reading.take_if(|reading| reading.thread.is_finished()) {
+            match reading.thread.join().map_err(|_| io::Error::other("its reader failed")).and_then(|reader| p.pty.read_on(reader)) {
+                Ok(reader) => p.reading = Some(Reading::start(*id, reader, d.events.clone())),
+                Err(e) => eprintln!("beacon: session daemon: pane {id} can no longer be read: {e}"),
+            }
+        } else if let Some(reading) = &p.reading {
+            reading.stop.store(false, Relaxed);
+        }
+    }
+}
+
+/// Give every shell to another program: see [`crate::handover`]. Returns
+/// only when that failed, with everything as it was.
+async fn hand_over(d: &mut Daemon, inbox: &mut mpsc::Receiver<Event>, to: &Leaving) -> io::Error {
+    if !to.force && !d.windows.is_empty() {
+        return io::Error::other("windows show its sessions");
+    }
+    if to.to != d.pipe && os::listening(&to.to) {
+        return io::Error::other("another session daemon is there already");
+    }
+    // Every terminal has to be one that can be given away, before any is.
+    if let Err(e) = d.panes.values().try_for_each(|p| p.pty.handles().map(drop)).and_then(|()| handover::able(&to.launch)) {
+        return e;
+    }
+    let moving = ServerMsg::Moving { to: to.to.clone() };
+    for window in d.windows.keys() {
+        d.clients.send(*window, &moving);
+    }
+    // (For that to be written, and for what was typed to get where it goes.)
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let typed = Instant::now();
+    while d.panes.values().any(|p| p.input.unread.load(Relaxed) > 0) && typed.elapsed() < Duration::from_secs(1) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let passed = if stop_reading(d, inbox).await { d.pass(&to.launch) } else { Err(io::Error::other("the shells' output could not be held")) };
+    match passed {
+        // The handles are not closed one by one, which would end the
+        // shells, but with the process.
+        Ok(()) => std::process::exit(0),
+        Err(e) => {
+            for p in d.panes.values() {
+                let _ = p.pty.inherit(false);
+            }
+            read_on(d);
+            e
+        }
+    }
+}
+
+impl Daemon {
+    /// Start the program of `launch` with all there is here.
+    fn pass(&mut self, launch: &Launch) -> io::Result<()> {
+        let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap_or_default();
+        let kept = self.kept();
+        // (For what a session shown by a window counts as having been left.)
+        let left = |s: &Session| kept.sessions.iter().find(|k| k.name == s.name).map_or(s.left, |k| k.left);
+        let mut state = handover::State { format: handover::FORMAT, pipe: self.pipe.clone(), file: self.file.as_ref().map(|file| file.path().to_string_lossy().into_owned()), next_pane: self.next_pane, leaves: self.leaves, scrollback: self.scrollback, ..Default::default() };
+        state.sessions = self
+            .sessions
+            .iter()
+            .map(|s| handover::Session { name: s.name.clone(), layout: text(&s.layout), pending: s.pending.iter().map(|(panes, tab)| (panes.clone(), text(tab))).collect(), left: left(s), since: s.since.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs()), lost: s.lost.clone() })
+            .collect();
+        let mut screens = Vec::new();
+        for (id, p) in &self.panes {
+            let (screen, (marks, running, attention)) = (p.screen(), p.tracker.found());
+            let mut pane = handover::Pane { id: *id, session: self.session_name(p.session), label: p.label.clone(), cwd: p.cwd.clone(), cols: p.size.0, rows: p.size.1, handles: p.pty.handles()?, marks, running, attention, bytes: screen.len(), ..Default::default() };
+            pane.said(p.tracker.activity());
+            state.panes.push(pane);
+            screens.push(screen);
+        }
+        let bytes = handover::encode(&state, &screens)?;
+        self.panes.values().try_for_each(|p| p.pty.inherit(true))?;
+        handover::pass(launch, &bytes)
+    }
+
+    /// Begin with what an earlier daemon gave.
+    fn take_over(&mut self, state: handover::State, screens: Vec<Vec<u8>>) -> io::Result<()> {
+        (self.next_pane, self.leaves, self.scrollback, self.served) = (state.next_pane.max(1), state.leaves, state.scrollback, true);
+        for s in state.sessions {
+            let id = self.new_session(Some(&s.name));
+            if let Some(new) = self.sessions.iter_mut().find(|new| new.id == id) {
+                new.layout = s.layout.into_bytes();
+                (new.left, new.lost) = (s.left, s.lost);
+                new.since = SystemTime::UNIX_EPOCH + Duration::from_secs(s.since.min(u32::MAX.into()));
+                new.pending = s.pending.into_iter().map(|(panes, tab)| (panes, tab.into_bytes())).collect();
+            }
+        }
+        for (p, screen) in state.panes.into_iter().zip(screens) {
+            let activity = p.activity();
+            // SAFETY: they are what the earlier daemon had of this terminal,
+            // and this process was started by it to have them.
+            let mut pty = unsafe { Pty::from_handles(&p.handles)? };
+            let (reader, writer) = (pty.take_reader().ok_or_else(|| io::Error::other("no pty reader"))?, pty.take_writer().ok_or_else(|| io::Error::other("no pty writer"))?);
+            let (cols, rows) = (p.cols.max(2), p.rows.max(1));
+            let mut term = Terminal::new(cols, rows).map_err(io::Error::other)?;
+            term.set_scrollback(self.scrollback);
+            term.write(&screen);
+            let session = self.session_id(&p.session).unwrap_or_else(|| self.new_session(Some(&p.session)));
+            let reading = Some(Reading::start(p.id, reader, self.events.clone()));
+            let tracker = Tracker::going_on((p.marks, p.running, p.attention), activity.clone());
+            self.next_pane = self.next_pane.max(p.id + 1);
+            self.panes.insert(p.id, Pane { pty, reading, input: Input::new(writer), term, size: (cols, rows), watchers: Vec::new(), lagging: Vec::new(), tracker, status: Status::Idle, activity, label: p.label, cwd: p.cwd, session, wrote: Instant::now() });
+        }
+        Ok(())
+    }
+}
+
 /// What a shell is running and where, in a few words: an agent's name
 /// or else the program's title, and the last part of its directory.
 fn running(label: &str, title: &str, dir: &str) -> String {
@@ -885,14 +1070,54 @@ fn about(shells: impl Iterator<Item = String>) -> String {
 /// already owns the pipe. With `keep`, a directory, the sessions are
 /// written down there, and those an earlier daemon wrote come back.
 pub async fn serve(pipe: &str, keep: Option<&Path>) -> io::Result<()> {
-    let mut server = Listener::bind(pipe)?;
+    serve_from(pipe, keep, None).await
+}
+
+type Given = (handover::State, Vec<Vec<u8>>);
+
+async fn serve_from(pipe: &str, keep: Option<&Path>, given: Option<Given>) -> io::Result<()> {
+    let bound = if given.is_none() { Some(Listener::bind(pipe)?) } else { None };
     let (events, mut inbox) = mpsc::channel(EVENTS_MAX);
-    let mut d = Daemon { panes: HashMap::new(), clients: Clients::default(), sessions: Vec::new(), windows: HashMap::new(), pids: HashMap::new(), watching: HashMap::new(), served: false, greeted: HashSet::new(), pipe: pipe.to_string(), next_session: 1, leaves: 0, next_pane: 1, scrollback: 10_000, events: events.clone(), file: None, asked: HashSet::new(), unasked: None };
+    let mut d = Daemon { panes: HashMap::new(), clients: Clients::default(), sessions: Vec::new(), windows: HashMap::new(), pids: HashMap::new(), watching: HashMap::new(), served: false, greeted: HashSet::new(), pipe: pipe.to_string(), next_session: 1, leaves: 0, next_pane: 1, scrollback: 10_000, events: events.clone(), file: None, asked: HashSet::new(), unasked: None, leaving: None };
+    let resumed = given.is_some();
+    let was = given.as_ref().and_then(|(state, _)| state.file.clone());
+    let mut server = match (bound, given) {
+        (Some(server), _) => server,
+        (None, Some((state, screens))) => {
+            // From here on an error must not close the terminals, which
+            // are still the earlier daemon's too: the process ends at once.
+            let gave_up = |e: io::Error| -> ! {
+                eprintln!("beacon: session daemon: {e}");
+                std::process::exit(1)
+            };
+            if let Err(e) = d.take_over(state, screens) {
+                gave_up(e);
+            }
+            let mut out = io::stdout();
+            let _ = out.write_all(handover::HAVE_IT).and_then(|()| out.flush());
+            // The pipe is free when that one has gone.
+            let began = Instant::now();
+            loop {
+                match Listener::bind(pipe) {
+                    Ok(server) => break server,
+                    Err(e) if began.elapsed() > Duration::from_secs(15) => gave_up(e),
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        }
+        (None, None) => unreachable!("there is a pipe or there are shells"),
+    };
     // (Only once the pipe is this daemon's: another's file is not to be read.)
     if let Some(dir) = keep {
         let (file, sessions) = kept::File::open(dir, VERSION, |version| os::listening(&os::pipe_of(version)));
+        // What the earlier daemon wrote down is here as it is.
+        if let Some(was) = was.filter(|was| Path::new(was) != file.path()) {
+            let _ = std::fs::remove_file(was);
+        }
         d.file = Some(file);
-        d.bring_back(sessions);
+        if !resumed {
+            d.bring_back(sessions);
+        }
     }
     let mut kept_at = Instant::now();
     let mut next_client = 1u64;
@@ -979,6 +1204,11 @@ pub async fn serve(pipe: &str, keep: Option<&Path>) -> io::Result<()> {
             Some(event) = inbox.recv() => {
                 d.event(event);
                 d.sync_status();
+                if let Some(to) = d.leaving.take() {
+                    let e = hand_over(&mut d, &mut inbox, &to).await;
+                    eprintln!("beacon: session daemon: the shells were not given to {}: {e}", to.launch.program.display());
+                    d.send(to.client, ServerMsg::Error { req: to.req, message: e.to_string() });
+                }
             }
         }
         d.clients.drop_stalled();
@@ -997,6 +1227,13 @@ pub fn run(pipe: &str) -> io::Result<()> {
 /// for the daemon that comes after this one: see [`serve`].
 pub fn run_keeping(pipe: &str, keep: Option<&Path>) -> io::Result<()> {
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(serve(pipe, keep))
+}
+
+/// Be the daemon after another one, which started this process and gives
+/// it its shells on `from`, the standard input: see [`crate::handover`].
+pub fn resume(pipe: &str, keep: Option<&Path>, from: &mut dyn Read) -> io::Result<()> {
+    let given = handover::decode(from)?;
+    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(serve_from(pipe, keep, Some(given)))
 }
 
 #[cfg(test)]

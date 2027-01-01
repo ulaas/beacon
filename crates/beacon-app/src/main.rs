@@ -11,6 +11,8 @@
 //!   beacon -e <program> [args]     a window that runs that program and closes when it ends
 //!     [--app-id <id>] [--title <title>] [--working-directory <dir>]   for launchers; also without -e
 //!   beacon --daemon [--pipe name] [--sessions dir]  the session daemon (normally started by a window)
+//!   beacon --take-over <pipe> [--pipe name] [--sessions dir]  have this program be the daemon in place
+//!     of the one on <pipe>, with all its shells as they are
 //!   beacon --end-sessions          end every shell the session daemon holds
 //!   beacon ctl <command>           script the session daemon (see ctl.rs)
 //!   beacon mcp                     serve the panes to agents as MCP tools (see mcp.rs)
@@ -159,6 +161,26 @@ fn load_shader(config: &Config, device: &wgpu::Device, renderer: &mut Renderer) 
     None
 }
 
+/// How `program`, a Beacon, is started as the daemon on `pipe`.
+fn daemon_of(program: PathBuf, pipe: &str, kept: Option<PathBuf>) -> beacon_mux::Launch {
+    let mut args = vec!["--daemon".into(), "--pipe".into(), pipe.into()];
+    // The user's own daemon writes its sessions down; one on a pipe of
+    // its own does where it is told to (`--sessions`).
+    let kept = if pipe == beacon_mux::default_pipe() { kept_dir() } else { kept };
+    if let Some(dir) = kept {
+        args.extend(["--sessions".into(), dir.to_string_lossy().into_owned()]);
+    }
+    beacon_mux::Launch { program, args }
+}
+
+/// Have `program`, a Beacon, take the shells of the daemon on `from` and
+/// be the daemon on `to` in its place.
+fn take_over(from: &str, program: PathBuf, to: &str, kept: Option<PathBuf>) -> std::io::Result<()> {
+    let mut launch = daemon_of(program, to, kept);
+    launch.args.push("--resume".into());
+    beacon_mux::hand_over(from, &launch, to, true)
+}
+
 /// Where the session daemon writes down its sessions, for them to come
 /// back after a restart of the computer.
 fn kept_dir() -> Option<std::path::PathBuf> {
@@ -176,14 +198,8 @@ fn daemon(config: &Config) -> Option<(String, beacon_mux::Launch)> {
     let pipe = config.session.pipe.clone().unwrap_or_else(beacon_mux::default_pipe);
     match std::env::current_exe() {
         Ok(program) => {
-            let mut args = vec!["--daemon".into(), "--pipe".into(), pipe.clone()];
-            // The user's own daemon writes its sessions down; one on a
-            // pipe of its own does where it is told to (`--sessions`).
-            let kept = if pipe == beacon_mux::default_pipe() { kept_dir() } else { config.session.kept.clone() };
-            if let Some(dir) = kept {
-                args.extend(["--sessions".into(), dir.to_string_lossy().into_owned()]);
-            }
-            Some((pipe, beacon_mux::Launch { program, args }))
+            let launch = daemon_of(program, &pipe, config.session.kept.clone());
+            Some((pipe, launch))
         }
         Err(e) => {
             eprintln!("beacon: cannot find this program to start the session daemon: {e}");
@@ -2041,9 +2057,24 @@ fn main() {
         }
         return;
     }
+    // Asked by a daemon of whatever version, before it gives its shells away.
+    if let Some(format) = flag(&args, "--can-resume") {
+        std::process::exit(if format.parse::<u32>().is_ok_and(|format| format <= beacon_mux::HANDOVER_FORMAT) { 0 } else { 1 });
+    }
+    // Take the shells of the daemon on a pipe into this program, as its own.
+    if let Some(from) = flag(&args, "--take-over") {
+        let to = flag(&args, "--pipe").unwrap_or_else(beacon_mux::default_pipe);
+        let taken = std::env::current_exe().and_then(|me| take_over(&from, me, &to, flag(&args, "--sessions").map(PathBuf::from)));
+        if let Err(e) = &taken {
+            eprintln!("beacon: the shells were not taken over: {e}");
+        }
+        std::process::exit(if taken.is_ok() { 0 } else { 1 });
+    }
     if args.iter().any(|a| a == "--daemon") {
         let pipe = flag(&args, "--pipe").unwrap_or_else(beacon_mux::default_pipe);
-        if let Err(e) = beacon_mux::daemon::run_keeping(&pipe, flag(&args, "--sessions").map(std::path::PathBuf::from).as_deref()) {
+        let kept = flag(&args, "--sessions").map(PathBuf::from);
+        let ran = if args.iter().any(|a| a == "--resume") { beacon_mux::daemon::resume(&pipe, kept.as_deref(), &mut std::io::stdin()) } else { beacon_mux::daemon::run_keeping(&pipe, kept.as_deref()) };
+        if let Err(e) = ran {
             eprintln!("beacon: session daemon: {e}");
             std::process::exit(1);
         }

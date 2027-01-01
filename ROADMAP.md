@@ -40,7 +40,7 @@ Version 1.0.1, December 2026.
 - Bell as a flash or a sound, cursor blink, padding.
 
 ### Sessions
-- A daemon keeps shells alive when a window closes (protocol version 10).
+- A daemon keeps shells alive when a window closes (protocol version 11).
 - Each window is on a session of its own; sessions are listed, switched,
   renamed and ended from the title bar or the palette, with a question
   before one is ended. The list says of each what its shells run and
@@ -177,7 +177,11 @@ gevrek's roadmap.
   daemon writes down the names, tabs, splits and directories of its
   sessions, and the next window on one starts new shells in them. Not yet
   seen over a real restart, only with the daemon ended at once.
-- 4.2 Running shells kept through an update of Beacon.
+- 4.2 (running shells kept through an update) is done: the daemon gives
+  them to the one of the new version, with their screens, as they run
+  (`beacon --take-over`, and by itself when a window of a new version
+  finds an earlier daemon that no window is on). The daemons of 1.0.12
+  and before cannot do it. Not yet seen in a real update.
 - 4.3 The session daemon on by default, once 4.1 and 4.2 hold.
 - 5.3 Sessions of another machine, over SSH.
 - 5.4 A single pane in a window of its own, for a window manager to tile.

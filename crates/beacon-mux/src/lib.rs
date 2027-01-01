@@ -8,6 +8,7 @@
 
 pub mod client;
 pub mod daemon;
+mod handover;
 mod kept;
 pub mod protocol;
 #[cfg(unix)]
@@ -20,7 +21,8 @@ use unix as os;
 #[cfg(windows)]
 use windows as os;
 
-pub use client::{Client, Event, Launch, PaneHandle};
+pub use client::{Client, Event, Launch, PaneHandle, hand_over};
+pub use handover::FORMAT as HANDOVER_FORMAT;
 pub use os::{default_pipe, listening};
 
 /// The pipes of daemons of earlier versions of this program that still
@@ -28,6 +30,12 @@ pub use os::{default_pipe, listening};
 /// speak the same language.
 pub fn older_daemons() -> Vec<String> {
     (1..protocol::VERSION).map(os::pipe_of).filter(|pipe| os::listening(pipe)).collect()
+}
+
+/// Those of them that can give their shells to this version's daemon, the
+/// latest first: see [`hand_over`].
+pub fn willing_daemons() -> Vec<String> {
+    (handover::FIRST..protocol::VERSION).rev().map(os::pipe_of).filter(|pipe| os::listening(pipe)).collect()
 }
 
 /// End the daemon listening on `pipe`, whatever version it speaks, by

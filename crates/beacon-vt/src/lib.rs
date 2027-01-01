@@ -204,6 +204,11 @@ impl Terminal {
             })?;
             if let Some(extras) = extras {
                 check(unsafe { sys::ghostty_formatter_set(f, sys::GHOSTTY_FORMATTER_OPT_EXTRAS, &extras as *const _ as *const c_void) })?;
+                // Empty rows at the end count: without them all that is
+                // above would come to stand lower than it did, and the
+                // cursor on top of some of it.
+                let trim = false;
+                check(unsafe { sys::ghostty_formatter_set(f, sys::GHOSTTY_FORMATTER_OPT_TRIM, &trim as *const _ as *const c_void) })?;
             }
             if let Some(sel) = selection {
                 // A line the terminal wrapped is one line, as the program
@@ -1306,3 +1311,26 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod rebuilt {
+    use super::Terminal;
+
+    #[test]
+    fn a_rebuilt_terminal_goes_on_where_the_first_one_was() {
+        // Full or not, with the last row empty, begun, or the cursor
+        // elsewhere, and with lines that wrap, some of them just now.
+        for (rows, text) in [(5, "0\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n"), (5, "0\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6"), (5, "0\r\n1\r\n"), (5, "0\r\n1\r\n2\r\n3\r\n4\r\n5\r\n\r\n\r\n"), (5, "0\r\n1\r\n2\r\n3\r\n4\r\n5\r\n\x1b[2;3H"), (5, "0\r\n1\r\n2\r\n3\r\n4\r\n5\x1b[J\x1b[3;1H\x1b[J"), (5, "\r\n\r\n"), (5, "a line of more than twenty letters\r\n\x1b[44mand another that wraps\x1b[0m\r\n\r\n"), (5, "twenty letters there"), (5, "0\r\n1\r\n2\r\n3\r\n4\r\ntwenty letters there")] {
+            for more in ["next\r\nand next", "\x1b[Hup\x1b[5;1Hdown\r\n\r\nend"] {
+                let mut first = Terminal::new(20, rows).unwrap();
+                first.set_scrollback(1000);
+                first.write(text.as_bytes());
+                let mut second = Terminal::new(20, rows).unwrap();
+                second.set_scrollback(1000);
+                second.write(&first.format_state().unwrap());
+                first.write(more.as_bytes());
+                second.write(more.as_bytes());
+                assert_eq!(second.plain_text().unwrap(), first.plain_text().unwrap(), "after {text:?} and {more:?}");
+            }
+        }
+    }
+}
