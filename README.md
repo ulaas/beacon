@@ -151,6 +151,13 @@ The settings file location depends on your system.
 
 `config.example.toml` describes every setting and every shortcut.
 
+Another program can give Beacon its colours, without a change to your
+settings: it writes `theme.toml` into the same folder, with what the
+settings have under `[theme]` (and a `[palette]` table for the sixteen text
+colours). They stand over the theme chosen, and single colours you set
+yourself stand over them. Beacon takes them as soon as the file is written,
+and its own theme again when the file is gone.
+
 ## Releasing
 
 Raise the version in `Cargo.toml`, push, then tag the commit:

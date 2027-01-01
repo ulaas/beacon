@@ -73,6 +73,7 @@ Version 1.0.1, December 2026.
 - Window opacity and Windows backdrops (Mica, Acrylic, Tabbed), changed
   while the window is open.
 - Themes, with every window colour and the sixteen text colours editable.
+- Colours given by another program in `theme.toml`, beside the settings.
 - Custom shaders in Shadertoy-style GLSL, and thirty effects that come
   with Beacon (`shader-file = "builtin:<name>"`). Up to three at once,
   each applied to what the one before it draws.

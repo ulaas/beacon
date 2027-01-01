@@ -1710,6 +1710,10 @@ impl Settings {
             let names: Vec<&str> = group.iter().map(|p| p.name).collect();
             rows.push(Row { h, el: ui::col().h(h).child(cards), words: format!("theme.name themes colour scheme {}", names.join(" ")), heading: false, ids: self.ids() });
         }
+        if cx.config.given.is_some() {
+            let file = cx.config.theme_file().unwrap_or_default();
+            rows.push(Self::note(&format!("Another program gives the colours, over the theme chosen here: {}", file.display()), cx));
+        }
         if customised {
             rows.push(Self::note("Choosing a theme resets custom colours. Edit them in Advanced under Colours.", cx));
         }

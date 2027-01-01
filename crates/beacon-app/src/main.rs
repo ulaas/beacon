@@ -1824,7 +1824,7 @@ fn apply_flags(config: &mut Config, args: &[String]) {
 
 /// The files whose changes should reload the settings.
 fn watched_files(config: &Config, args: &[String]) -> Vec<PathBuf> {
-    Config::path(explicit_config(args).as_deref()).into_iter().chain(config.shader_paths()).collect()
+    Config::path(explicit_config(args).as_deref()).into_iter().chain(config.theme_file()).chain(config.shader_paths()).collect()
 }
 
 /// Whether any of `paths` changed since the last call. A path seen for
