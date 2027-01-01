@@ -10,7 +10,7 @@ use crate::{
 use crate::agent;
 use crate::settings::{self, Edit, Settings};
 use beacon_pty::{Pty, SpawnOptions};
-use beacon_vt::Status;
+use beacon_vt::{Status, status::{Activity, Progress}};
 use beacon_vt::vi::{Vi, ViAnswer, ViKey, ViSelect};
 use beacon_render::{CursorInputs, Font, Instance, PaneDraw, PaneSurface, Painter, Renderer};
 use beacon_ui::{self as ui, El, Frame, Id, TextInput};
@@ -114,6 +114,17 @@ fn status_dot(t: &Theme, status: Status) -> ui::Color {
         Status::Busy => t.accent,
         Status::Idle => [t.text_dim[0], t.text_dim[1], t.text_dim[2], 0.6],
     }
+}
+
+/// How far a program is, in a word, and whether it failed; nothing for one
+/// that does not say how far: that it works is seen by its dot.
+fn progress_words(progress: Progress) -> Option<(String, bool)> {
+    Some(match progress {
+        Progress::Percent(n) => (format!("{n}%"), false),
+        Progress::Paused(n) => (format!("paused {n}%"), false),
+        Progress::Failed(n) => (format!("failed {n}%"), true),
+        Progress::Unknown => return None,
+    })
 }
 
 /// A message shown in a corner of the window for a while.
@@ -410,6 +421,9 @@ pub struct Session {
     /// does it for the shells it holds and reports the result.
     tracker: beacon_vt::status::Tracker,
     status: Status,
+    /// What the pane's programs say of their work: how far it is, and how
+    /// the last command ended.
+    activity: Activity,
     /// The name the pane was started under, for an agent; else empty.
     label: String,
     /// The directory the shell was started in; empty for Beacon's own.
@@ -502,7 +516,7 @@ impl Session {
         let mut term = Terminal::new(grid.0, grid.1).map_err(std::io::Error::other)?;
         apply_terminal(&mut term, opts);
         term.write(theme_colors(theme).as_bytes());
-        Ok(Session { term, frame: RenderState::new().map_err(std::io::Error::other)?, keys: KeyEncoder::new().map_err(std::io::Error::other)?, mouse: MouseEncoder::new().map_err(std::io::Error::other)?, link, writer, grid, tracker: Default::default(), status: Status::Idle, label: String::new(), cwd: String::new(), vi: None })
+        Ok(Session { term, frame: RenderState::new().map_err(std::io::Error::other)?, keys: KeyEncoder::new().map_err(std::io::Error::other)?, mouse: MouseEncoder::new().map_err(std::io::Error::other)?, link, writer, grid, tracker: Default::default(), status: Status::Idle, activity: Activity::default(), label: String::new(), cwd: String::new(), vi: None })
     }
 
     /// The daemon's id for this session's pane, if it lives there.
@@ -543,6 +557,10 @@ impl Session {
             let status = self.tracker.status(now);
             any |= status != self.status;
             self.status = status;
+            if *self.tracker.activity() != self.activity {
+                self.activity = self.tracker.activity().clone();
+                any = true;
+            }
         }
         any
     }
@@ -622,7 +640,7 @@ impl Session {
                 self.term.write(bytes);
                 self.term.write(theme_colors(theme).as_bytes());
             }
-            Event::Status { status, .. } => self.status = *status,
+            Event::Status { status, activity, .. } => (self.status, self.activity) = (*status, activity.clone()),
             Event::Exited { .. } | Event::Disconnected => {
                 if let Link::Remote { exited, .. } = &mut self.link {
                     *exited = true;
@@ -746,6 +764,21 @@ impl Tab {
     /// The most pressing status among the tab's panes.
     fn status(&self) -> Status {
         self.tree.maximum(|p| p.session.status).unwrap_or_default()
+    }
+
+    /// How far the work in the tab is, of the pane whose word weighs most:
+    /// one that failed, then one that is paused, then the one with the
+    /// most left to do. And whether it failed.
+    fn progress(&self) -> Option<(String, bool)> {
+        let panes = self.tree.leaves();
+        let of = panes.iter().filter_map(|(.., pane)| pane.session.activity.progress);
+        of.max_by_key(|progress| match progress {
+            Progress::Failed(n) => (3, 100 - n),
+            Progress::Paused(n) => (2, 100 - n),
+            Progress::Percent(n) => (1, 100 - n),
+            Progress::Unknown => (0, 0),
+        })
+        .and_then(progress_words)
     }
 
     fn title(&self) -> String {
@@ -1396,9 +1429,13 @@ impl Shell {
             let mut session = Session::remote(mux.handle(info.id), (info.cols, info.rows), &theme, &opts).ok()?;
             session.label = info.label.clone();
             session.cwd = info.cwd.clone();
+            // The daemon tells of changes alone: how it is now came with the list.
+            (session.status, session.activity) = (info.status, info.activity.clone());
             mux.attach(info.id);
             next_pane += 1;
-            Some((next_pane - 1, PaneState::new(session)))
+            // One that waits since before the window came does not ring for it.
+            let rang = info.status == Status::Waiting;
+            Some((next_pane - 1, PaneState { rang, ..PaneState::new(session) }))
         };
         for tab in tabs {
             let mut focus = None;
@@ -4449,7 +4486,8 @@ impl Shell {
                 .child({
                     let title = ui::text(tab.title(), 13.0 * s, if active { t.text } else { t.text_dim }).truncate();
                     if active { title.bold() } else { title }
-                });
+                })
+                .children(tab.progress().map(|(words, failed)| ui::text(words, 11.0 * s, if failed { t.danger } else { t.text_dim })));
             if active || !compact {
                 el = el.child(ui::row().id(ID_TAB_CLOSE + i as Id).w(18.0 * s).h(18.0 * s).center().radius(4.0 * s).hover_bg(t.hover_strong).child(self.icon("\u{E8BB}", 8.0, t.text_dim)));
             }
@@ -5869,6 +5907,19 @@ mod tests {
         assert_eq!((first.session_name(), first.tabs.len()), (Some("1"), 1));
         assert_eq!((second.session_name(), second.tabs.len()), (Some("2"), 1));
         settled(&[("1", 1, 1), ("2", 1, 1)]);
+
+        // What a pane does is known as the window comes, and one that waits
+        // since before does not ring for it.
+        let mux = second.mux.take().unwrap();
+        use beacon_vt::{Status, status::{Activity, Progress}};
+        let activity = Activity { progress: Some(Progress::Percent(37)), ..Default::default() };
+        let was = beacon_mux::PaneInfo { id: 999, cols: 80, rows: 24, status: Status::Waiting, activity, ..Default::default() };
+        second.adopt_tabs(&mux, vec![was], Default::default(), Vec::new());
+        second.mux = Some(mux);
+        let tab = second.tabs.pop().unwrap();
+        assert_eq!((tab.status(), tab.progress()), (Status::Waiting, Some(("37%".to_string(), false))));
+        assert!(tab.tree.leaves().iter().all(|(.., pane)| pane.rang));
+        second.active = 0;
 
         // The list tells them apart, and offers the rest.
         second.prompt_sessions();

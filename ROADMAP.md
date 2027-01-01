@@ -63,6 +63,9 @@ Version 1.0.1, December 2026.
   session in `BEACON_SESSION`, and `beacon ctl` in it talks to that daemon.
 - A pane tells beside its status how far its program is (OSC 9;4), what
   it asked for attention with, and the exit code of its last command.
+  A tab shows how far its work is; the status bar that of the focused
+  pane, and the code of a command that failed until the next begins.
+- A window that opens on a session knows at once what its panes do.
 - `beacon ctl watch` tells how the sessions and panes are, a line of JSON
   each time that changes, with the processes of the windows that show
   each session; `beacon ctl focus` has the window that shows a pane go to
@@ -171,8 +174,7 @@ serve any other program as well. The numbers are those of section 2f of
 gevrek's roadmap.
 
 - 1.1 to 1.3 (panes that know themselves, a richer status, `beacon ctl
-  watch` and `focus`) are done: see Sessions, above. Left of them: the
-  window itself shows nothing yet of progress and exit codes.
+  watch` and `focus`) are done: see Sessions, above.
 - 4.1 (sessions brought back after a restart of the computer) is done: the
   daemon writes down the names, tabs, splits and directories of its
   sessions, and the next window on one starts new shells in them. Not yet

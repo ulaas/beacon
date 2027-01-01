@@ -104,6 +104,11 @@ Press **F11** to toggle Focus mode. The terminal panes fill the window.
 Press F11 again to restore the title bar, tabs, sidebar and status bar.
 You can still open Find, Settings and the command palette by keyboard.
 
+A program that says how far it is (most build tools and downloads that show
+progress in the taskbar of Windows Terminal do) has that in its tab and in the
+status bar. The status bar also says the exit code of a command that failed,
+until the next one begins, where the shell tells it (cmd does not).
+
 To start new windows in Focus mode, enable **Settings → Appearance →
 Workspace → Launch in Focus mode**, or set `focus-mode = true` under
 `[window]`. Change F11 in **Settings → Shortcuts → Focus mode**.

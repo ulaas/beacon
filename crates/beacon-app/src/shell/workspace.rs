@@ -225,6 +225,7 @@ impl Shell {
                     .child(El::default().w(7.0 * s).h(7.0 * s).radius(4.0 * s).bg(dot))
                     .child(if on { label.bold() } else { label })
                     .child(ui::spacer())
+                    .children(tab.progress().map(|(words, failed)| ui::text(words, 11.0 * s, if failed { t.danger } else { t.text_dim })))
                     .child(
                         ui::row()
                             .id(ID_TAB_CLOSE + i as Id)
@@ -316,6 +317,14 @@ impl Shell {
         })
     }
 
+    /// What the status bar says of the work in the focused pane, and
+    /// whether it went wrong.
+    fn work_words(&self) -> Vec<(String, bool)> {
+        let Some(session) = self.tabs.get(self.active).and_then(Tab::session) else { return Vec::new() };
+        let exit = session.activity.exit.filter(|code| *code != 0);
+        session.activity.progress.and_then(progress_words).into_iter().chain(exit.map(|code| (format!("Exit code {code}"), true))).collect()
+    }
+
     pub(super) fn status_bar(&self) -> Option<El> {
         if !self.show_status() {
             return None;
@@ -352,6 +361,11 @@ impl Shell {
             place = place.child(text(dir.as_deref().unwrap_or(state)).truncate_start());
         }
         row = row.child(place);
+        // How far the program is that runs here, or how the last one ended
+        // where that was not well.
+        for (words, failed) in self.work_words() {
+            row = row.child(ui::text(words, 11.5 * s, if failed { t.danger } else { t.text_dim })).child(El::default().w(8.0 * s));
+        }
         if session.term.scrollbar().is_some_and(|sb| !sb.at_bottom()) {
             row = row.child(button(BOTTOM).bg(t.selected).child(self.icon("\u{E70D}", 9.0, t.accent)).child(ui::text("Latest", 11.5 * s, t.text)));
         }
@@ -557,6 +571,40 @@ mod tests {
         assert_eq!(layout(&mut shell).x, 0.0);
         shell.size = (1000, 620);
         assert_eq!(layout(&mut shell).x, narrow.x);
+    }
+
+    #[test]
+    fn a_tab_and_the_status_bar_tell_how_far_the_work_is_and_how_it_ended() {
+        let mut shell = window();
+        shell.split(Dir::Right);
+        let say = |shell: &mut Shell, pane: usize, bytes: &[u8]| {
+            let mut panes = shell.tabs[0].tree.leaves_mut();
+            let session = &mut panes[pane].2.session;
+            session.tracker.output(bytes, std::time::Instant::now());
+            session.activity = session.tracker.activity().clone();
+        };
+        assert_eq!((shell.tabs[0].progress(), shell.work_words()), (None, vec![]));
+        // The one with the most left to do speaks for the tab; the status
+        // bar is of the focused pane, the second.
+        say(&mut shell, 0, b"\x1b]9;4;1;20\x07");
+        say(&mut shell, 1, b"\x1b]9;4;1;60\x07");
+        assert_eq!(shell.tabs[0].progress(), Some(("20%".into(), false)));
+        assert_eq!(shell.work_words(), [("60%".to_string(), false)]);
+        say(&mut shell, 1, b"\x1b]9;4;2;60\x07");
+        assert_eq!(shell.tabs[0].progress(), Some(("failed 60%".into(), true)));
+        say(&mut shell, 1, b"\x1b]9;4;3\x07");
+        assert_eq!(shell.work_words(), [], "it does not say how far");
+        // A command that ends well leaves nothing behind, another its code
+        // until the next begins.
+        say(&mut shell, 1, b"\x1b]133;C\x07\x1b]133;D;0\x07");
+        assert_eq!(shell.work_words(), []);
+        say(&mut shell, 1, b"\x1b]133;C\x07\x1b]133;D;3\x07");
+        assert_eq!(shell.work_words(), [("Exit code 3".to_string(), true)]);
+        layout(&mut shell);
+        shell.toggle_vertical_tabs();
+        layout(&mut shell);
+        say(&mut shell, 1, b"\x1b]133;C\x07");
+        assert_eq!(shell.work_words(), []);
     }
 
     #[test]
