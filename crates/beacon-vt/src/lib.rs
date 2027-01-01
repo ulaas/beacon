@@ -9,6 +9,7 @@ pub mod status;
 pub use status::Status;
 mod find;
 pub use find::{Link, Search, Span, address_around};
+pub mod vi;
 
 use std::{ffi::c_void, fmt, ptr};
 
@@ -205,6 +206,10 @@ impl Terminal {
                 check(unsafe { sys::ghostty_formatter_set(f, sys::GHOSTTY_FORMATTER_OPT_EXTRAS, &extras as *const _ as *const c_void) })?;
             }
             if let Some(sel) = selection {
+                // A line the terminal wrapped is one line, as the program
+                // wrote it; a block is taken row by row.
+                let unwrap = !sel.rectangle;
+                check(unsafe { sys::ghostty_formatter_set(f, sys::GHOSTTY_FORMATTER_OPT_UNWRAP, &unwrap as *const _ as *const c_void) })?;
                 check(unsafe { sys::ghostty_formatter_set(f, sys::GHOSTTY_FORMATTER_OPT_SELECTION, sel as *const _ as *const c_void) })?;
             }
             let (mut p, mut len) = (ptr::null_mut::<u8>(), 0usize);

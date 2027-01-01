@@ -237,6 +237,11 @@ impl Preset {
         PRESETS.iter().find(|p| p.id.eq_ignore_ascii_case(id.trim()))
     }
 
+    /// The one that colours given from elsewhere are put over.
+    pub fn plain(light: bool) -> &'static Preset {
+        PRESETS.iter().find(|p| p.light == light).unwrap_or(&PRESETS[0])
+    }
+
     pub fn theme(&self) -> Theme {
         // Hover and borders are a wash of the colour that contrasts with
         // the background: white on dark themes, black on light ones.
@@ -265,6 +270,12 @@ impl Preset {
             light: self.light,
         }
     }
+}
+
+/// Whether text on this colour, 0xRRGGBB, is to be dark.
+pub fn is_light(rgb: u32) -> bool {
+    let (r, g, b) = (rgb >> 16 & 255, rgb >> 8 & 255, rgb & 255);
+    r * 299 + g * 587 + b * 114 > 140_000
 }
 
 impl Theme {
@@ -296,6 +307,7 @@ mod tests {
         for (i, p) in PRESETS.iter().enumerate() {
             assert!(PRESETS.iter().skip(i + 1).all(|q| q.id != p.id && q.name != p.name), "{}", p.id);
             assert_eq!(Preset::find(&p.id.to_uppercase()).map(|f| f.id), Some(p.id));
+            assert_eq!(is_light(p.term_bg), p.light, "{}", p.id);
             assert_eq!(p.theme().light, luminance(p.term_bg) > 0.5, "{} is marked light or dark wrongly", p.id);
         }
         assert!(Preset::find("no-such-theme").is_none());

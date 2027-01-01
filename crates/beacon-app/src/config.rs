@@ -44,7 +44,18 @@ pub struct Config {
     /// Directory of the file this was read from, for relative paths.
     #[serde(skip)]
     pub dir: Option<PathBuf>,
+    /// What [`THEME_FILE`] beside that file says, where there is one.
+    #[serde(skip)]
+    pub given: Option<ThemeConfig>,
+    /// Why it cannot be read, where it cannot.
+    #[serde(skip)]
+    pub not_given: Option<String>,
 }
+
+/// Colours another program gives, beside the settings file: what the
+/// settings have under `[theme]`, without that heading. They stand over
+/// the theme chosen; single colours of the user's own stand over them.
+pub const THEME_FILE: &str = "theme.toml";
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
@@ -244,7 +255,7 @@ fn default_shell() -> String {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { overridden: Vec::new(), shell: default_shell(), font: FontConfig::default(), window: WindowConfig::default(), theme: ThemeConfig::default(), terminal: TerminalConfig::default(), session: SessionConfig::default(), agent: AgentConfig::default(), updates: UpdatesConfig::default(), layout: Vec::new(), keys: Default::default(), dir: None }
+        Config { overridden: Vec::new(), shell: default_shell(), font: FontConfig::default(), window: WindowConfig::default(), theme: ThemeConfig::default(), terminal: TerminalConfig::default(), session: SessionConfig::default(), agent: AgentConfig::default(), updates: UpdatesConfig::default(), layout: Vec::new(), keys: Default::default(), dir: None, given: None, not_given: None }
     }
 }
 
@@ -321,6 +332,7 @@ impl Config {
         for name in self.theme.palette.keys().filter(|name| !crate::theme::PALETTE_NAMES.contains(&name.as_str())) {
             problems.push(format!("[theme.palette] \"{name}\" is not a text colour; use one of: {}", crate::theme::PALETTE_NAMES.join(", ")));
         }
+        problems.extend(self.not_given.clone());
         problems
     }
 
@@ -335,12 +347,34 @@ impl Config {
         let Some(path) = Self::path(explicit) else { return Ok(Config::default()) };
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && explicit.is_none() => return Ok(Config::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && explicit.is_none() => String::new(),
             Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
         };
         let mut config = Self::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         config.dir = path.parent().map(Path::to_path_buf);
+        config.take_given();
         Ok(config)
+    }
+
+    /// Where the colours another program gives are looked for.
+    pub fn theme_file(&self) -> Option<PathBuf> {
+        self.dir.as_ref().map(|dir| dir.join(THEME_FILE))
+    }
+
+    /// Read them. Mistakes in that file leave the settings as they are:
+    /// they are not the user's.
+    fn take_given(&mut self) {
+        (self.given, self.not_given) = (None, None);
+        let Some(path) = self.theme_file() else { return };
+        let read = match std::fs::read_to_string(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => Err(e.to_string()),
+            Ok(text) => toml::from_str::<ThemeConfig>(&text).map_err(|e| e.to_string()),
+        };
+        match read {
+            Ok(given) => self.given = Some(given),
+            Err(e) => self.not_given = Some(format!("{}: {e}", path.display())),
+        }
     }
 
     /// The shaders set, in the order they are applied; a slot left empty
@@ -382,10 +416,29 @@ impl Config {
         f
     }
 
-    /// The built-in theme with this file's colours applied.
+    /// The built-in theme with the colours given and then this file's own
+    /// applied.
     pub fn theme(&self) -> Theme {
-        let c = &self.theme;
-        let mut t = c.name.as_deref().and_then(crate::theme::Preset::find).map_or_else(Theme::midnight, |p| p.theme());
+        let named = |c: &ThemeConfig| c.name.as_deref().and_then(crate::theme::Preset::find).map(|p| p.theme());
+        let Some(given) = &self.given else {
+            return self.theme.over(named(&self.theme).unwrap_or_else(Theme::midnight));
+        };
+        // What the colours do not say (washes, borders) goes by whether
+        // they are light or dark, not by the theme chosen here.
+        let light = given.background.is_some_and(|Hex(v)| crate::theme::is_light(v));
+        let base = named(given).unwrap_or_else(|| crate::theme::Preset::plain(light).theme());
+        let mut t = given.over(base);
+        if let Some(Hex(accent)) = given.accent {
+            t.selected = beacon_ui::rgba(accent, if t.light { 0.20 } else { 0.16 });
+        }
+        self.theme.over(t)
+    }
+}
+
+impl ThemeConfig {
+    /// `t` with these colours in it.
+    fn over(&self, mut t: Theme) -> Theme {
+        let c = self;
         if let Some(Hex(v)) = c.background {
             t.term_bg = v;
         }
@@ -415,6 +468,30 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colours_another_program_gives_stand_between_the_theme_and_ones_own() {
+        let dir = std::env::temp_dir().join(format!("beacon-given-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, given) = (dir.join("config.toml"), dir.join(THEME_FILE));
+        std::fs::write(&file, "[theme]\nname = \"ember\"\nselection = \"#010203\"\n").unwrap();
+        let read = || Config::read(Some(&file)).unwrap();
+        assert_eq!(read().theme().term_bg, crate::theme::Preset::find("ember").unwrap().theme().term_bg);
+
+        std::fs::write(&given, "background = \"#fbf1c7\"\nforeground = \"#3c3836\"\naccent = \"#076678\"\nselection = \"#d5c4a1\"\n[palette]\nred = \"#cc241d\"\n").unwrap();
+        let (c, t) = (read(), read().theme());
+        assert_eq!((t.term_bg, t.term_fg, t.palette[1]), (0xfbf1c7, 0x3c3836, 0xcc241d));
+        assert_eq!(t.selection, 0x010203, "the user's own colour stays");
+        assert!(t.light, "light by what is given, whatever the theme chosen is");
+        assert_eq!(t.selected, beacon_ui::rgba(0x076678, 0.20));
+        assert!(c.problems().is_empty());
+
+        // One that cannot be read is told, and changes nothing.
+        std::fs::write(&given, "background = \"beige\"\n").unwrap();
+        let c = read();
+        assert!(c.problems()[0].contains(THEME_FILE) && !c.theme().light);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn single_text_colours_change_the_theme() {

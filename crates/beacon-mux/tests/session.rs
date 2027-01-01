@@ -1,7 +1,7 @@
 //! End to end: a real daemon, real shells, clients that come and go.
 
-use beacon_mux::{Client, Event};
-use beacon_vt::{Status, Terminal};
+use beacon_mux::{Client, Event, PaneInfo, Shown};
+use beacon_vt::{Status, Terminal, status::Progress};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,7 @@ mod os {
     pub const DEAF: &str = "ping.exe -n 60 127.0.0.1";
     /// What to type to have a file written out.
     pub const SHOW: &str = "type";
+    pub const PLACE: &[u8] = b"echo [%BEACON_PANE%:%BEACON_SESSION%]\r";
     pub const WHERE: &[u8] = b"cd\r";
     pub const BELL: &[u8] = b"echo \x07\r";
 }
@@ -28,6 +29,7 @@ mod os {
     pub const SHELL: &str = "env PS1=$ sh";
     pub const DEAF: &str = "sleep 60";
     pub const SHOW: &str = "cat";
+    pub const PLACE: &[u8] = b"echo \"[$BEACON_PANE:$BEACON_SESSION]\"\r";
     pub const WHERE: &[u8] = b"pwd\r";
     pub const BELL: &[u8] = b"printf '\\a'\r";
 }
@@ -240,7 +242,7 @@ fn shells_outlive_their_clients() {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match second.wait(Duration::from_millis(200)) {
-            Some(Event::Status { pane: p, status: Status::Waiting }) if p == extra => break,
+            Some(Event::Status { pane: p, status: Status::Waiting, .. }) if p == extra => break,
             _ => assert!(Instant::now() < deadline, "the bell was not reported"),
         }
     }
@@ -380,6 +382,70 @@ fn a_tab_moves_whole() {
     }
     drop((from, to, later));
     daemon.join().unwrap().unwrap();
+}
+
+/// Wait until a client that watches is told of a state that `fits`.
+fn told(client: &Client, what: &str, fits: impl Fn(&[Shown], &[PaneInfo]) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut last = None;
+    loop {
+        match client.wait(Duration::from_millis(200)) {
+            Some(Event::State { sessions, panes }) if fits(&sessions, &panes) => return,
+            Some(event @ Event::State { .. }) => last = Some(event),
+            _ => {}
+        }
+        assert!(Instant::now() < deadline, "never told of {what}; last: {last:?}");
+    }
+}
+
+#[test]
+fn a_client_that_watches_is_told_and_keeps_no_daemon_running() {
+    let pipe = os::pipe("watch");
+    let daemon = {
+        let pipe = pipe.clone();
+        std::thread::spawn(move || beacon_mux::daemon::run(&pipe))
+    };
+    // It comes first, and the daemon still waits for the window.
+    let watcher = connect(&pipe);
+    watcher.watch();
+    told(&watcher, "nothing", |sessions, panes| sessions.is_empty() && panes.is_empty());
+
+    let mut first = window(&pipe, "work");
+    let pane = first.spawn_wait(os::SHELL, 60, 10).unwrap();
+    let here = std::process::id();
+    told(&watcher, "the window and its pane", |sessions, panes| sessions == [Shown { name: "work".into(), pids: vec![here] }] && panes.len() == 1 && panes[0].id == pane);
+
+    // The shell knows where it is.
+    first.input(pane, os::PLACE);
+    let mut term = Terminal::new(60, 10).unwrap();
+    first.attach(pane);
+    until(&first, &mut term, pane, &format!("[{pane}:work]"));
+
+    // What asks for attention does so with its words.
+    let notes = std::env::temp_dir().join(format!("beacon-mux-watch-{}.txt", std::process::id()));
+    std::fs::write(&notes, "\x1b]9;4;1;37\x07\x1b]9;Which one?\x07").unwrap();
+    first.input(pane, format!("{} \"{}\"\r", os::SHOW, notes.display()).as_bytes());
+    told(&watcher, "the question", |_, panes| panes.iter().any(|p| p.status == Status::Waiting && p.activity.message == "Which one?" && p.activity.progress == Some(Progress::Percent(37))));
+    let _ = std::fs::remove_file(&notes);
+
+    // Asked to, the window that shows a pane goes to it.
+    let mut script = connect(&pipe);
+    assert_eq!(script.focus(pane).unwrap(), [here]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while first.wait(Duration::from_millis(200)) != Some(Event::Show { pane }) {
+        assert!(Instant::now() < deadline, "the window was not asked");
+    }
+    assert!(script.focus(pane + 1).unwrap_err().to_string().contains("no pane"));
+
+    drop(first);
+    told(&watcher, "no window", |sessions, panes| sessions == [Shown { name: "work".into(), pids: vec![] }] && panes.len() == 1);
+    assert!(script.focus(pane).unwrap_err().to_string().contains("no window shows session work"));
+
+    // The last shell ends, and the daemon with it, watched or not.
+    script.kill(pane);
+    drop(script);
+    daemon.join().unwrap().unwrap();
+    drop(watcher);
 }
 
 #[test]

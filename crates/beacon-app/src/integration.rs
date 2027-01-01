@@ -16,12 +16,13 @@
 use std::path::{Path, PathBuf};
 
 /// What PowerShell runs once it has loaded the user's profile: wrap the
-/// prompt, whatever the profile made it, to mark where it starts (OSC
+/// prompt, whatever the profile made it, to say how the last command
+/// ended and to mark where the prompt starts (OSC
 /// 133; PowerShell does not draw a prompt again when the terminal is
 /// resized, and says so) and to report the directory first.
 /// Written without double quotes, so it can sit inside a pair of them,
 /// and with `[char]27` since Windows PowerShell knows no escape for it.
-const POWERSHELL: &str = "$global:__beacon_prompt=$function:prompt;function global:prompt{[Console]::Write([char]27+']133;A;redraw=0'+[char]7);$l=$executionContext.SessionState.Path.CurrentLocation;if($l.Provider.Name -eq 'FileSystem'){[Console]::Write([char]27+']7;file://localhost/'+$l.ProviderPath+[char]7)};& $global:__beacon_prompt}";
+const POWERSHELL: &str = "$global:__beacon_prompt=$function:prompt;function global:prompt{$c=if($?){0}elseif($global:LASTEXITCODE){$global:LASTEXITCODE}else{1};[Console]::Write([char]27+']133;D;'+$c+[char]7+[char]27+']133;A;redraw=0'+[char]7);$l=$executionContext.SessionState.Path.CurrentLocation;if($l.Provider.Name -eq 'FileSystem'){[Console]::Write([char]27+']7;file://localhost/'+$l.ProviderPath+[char]7)};& $global:__beacon_prompt}";
 
 /// The prompt for cmd.exe: the mark of where it starts, the report, the
 /// prompt it has by default, and the mark of where it ends.
@@ -82,7 +83,16 @@ __beacon_cwd() {
 # prompt again when the terminal is resized, and says so. ble.sh keeps
 # count of where the cursor is, so there the start is marked without
 # asking for a line of its own.
+# How the last command ended is told first. What runs before a prompt
+# finds that in $? in turn, so it is taken note of ahead of the rest, and
+# left as it was.
+__beacon_ended() {
+    __beacon_code=$?
+    return $__beacon_code
+}
+
 __beacon_precmd() {
+    [[ ${__beacon_code-} ]] && builtin printf '\e]133;D;%s\a' "$__beacon_code"
     __beacon_cwd
     if ((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4))); then
         [[ $PS1 == *'\e]133;B\a'* ]] || PS1+='\[\e]133;B\a\]'
@@ -101,9 +111,9 @@ __beacon_precmd
 if [[ ${BLE_VERSION-} && $(type -t blehook) == function ]]; then
     blehook PRECMD+=__beacon_precmd
 elif [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == 'declare -a'* ]]; then
-    PROMPT_COMMAND+=(__beacon_precmd)
+    PROMPT_COMMAND=(__beacon_ended "${PROMPT_COMMAND[@]}" __beacon_precmd)
 else
-    PROMPT_COMMAND=${PROMPT_COMMAND:+$PROMPT_COMMAND$'\n'}__beacon_precmd
+    PROMPT_COMMAND=__beacon_ended$'\n'${PROMPT_COMMAND:+$PROMPT_COMMAND$'\n'}__beacon_precmd
 fi
 "#;
 
@@ -141,7 +151,9 @@ if [[ -o interactive ]]; then
     # command's output starts. A theme may make PS1 anew before each
     # prompt, so this is kept the last thing to run before one.
     __beacon_precmd() {
+        local code=$?
         emulate -L zsh
+        builtin printf '\e]133;D;%s\a' $code
         __beacon_cwd
         [[ $PS1 == *$'\e]133;A\a'* ]] || PS1=$'%{\e]133;A\a%}'$PS1$'%{\e]133;B\a%}'
         if [[ $precmd_functions[-1] != __beacon_precmd ]]; then
@@ -158,8 +170,9 @@ fi
 /// What fish runs once it has read the user's configuration: report the
 /// directory now, and each time it changes. Fish marks its prompts for
 /// the terminal (OSC 133) by itself from version 4 on; before that it is
-/// asked to mark where a prompt starts and where a command's output does.
-const FISH: &str = r"function __beacon_cwd --on-variable PWD; printf '\e]7;file://%s%s\a' $hostname (string escape --style=url -- $PWD); end; __beacon_cwd; if string match -qr '^[0-3]\.' -- $version; function __beacon_prompt --on-event fish_prompt; printf '\e]133;A\a'; end; function __beacon_output --on-event fish_preexec; printf '\e]133;C\a'; end; end";
+/// asked to mark where a prompt starts, where a command's output does,
+/// and how the command ended.
+const FISH: &str = r"function __beacon_cwd --on-variable PWD; printf '\e]7;file://%s%s\a' $hostname (string escape --style=url -- $PWD); end; __beacon_cwd; if string match -qr '^[0-3]\.' -- $version; function __beacon_prompt --on-event fish_prompt; printf '\e]133;A\a'; end; function __beacon_output --on-event fish_preexec; printf '\e]133;C\a'; end; function __beacon_ended --on-event fish_postexec; printf '\e]133;D;%s\a' $status; end; end";
 
 /// What nushell runs once it has read the user's configuration. It
 /// reports its directory and marks its prompts by itself when its

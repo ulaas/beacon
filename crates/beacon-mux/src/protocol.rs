@@ -5,19 +5,19 @@
 //! of a payload is preceded by its `u32` length, and one at the end
 //! simply takes the rest.
 
-use beacon_vt::Status;
+use beacon_vt::{Status, status::{Activity, Progress}};
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Bumped whenever the messages change incompatibly.
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 
 /// Largest payload either side accepts, and so the largest either sends.
 pub const MAX_FRAME: usize = 64 << 20;
 
 pub type PaneId = u64;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PaneInfo {
     pub id: PaneId,
     pub cols: u16,
@@ -32,11 +32,15 @@ pub struct PaneInfo {
     pub cwd: String,
     /// The session the pane belongs to.
     pub session: String,
+    /// What its programs say of their work.
+    pub activity: Activity,
+    /// What it runs and where, for a person to read.
+    pub about: String,
 }
 
 /// A session: a named set of shells with their arrangement, which a
 /// window shows. It lives on when no window does.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SessionInfo {
     pub name: String,
     pub panes: u32,
@@ -53,6 +57,16 @@ pub struct SessionInfo {
     pub shells: Vec<String>,
     /// The last lines on the screen of the shell that wrote most recently.
     pub screen: String,
+    /// The processes of the windows showing it, by the system's numbers.
+    pub pids: Vec<u32>,
+}
+
+/// A session and the processes of the windows that show it, as a
+/// [`ServerMsg::State`] tells of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Shown {
+    pub name: String,
+    pub pids: Vec<u32>,
 }
 
 /// For [`ClientMsg::Hello`]: attach to the session most recently left
@@ -100,6 +114,13 @@ pub enum ClientMsg {
     MoveTab { panes: Vec<PaneId>, session: String, tab: Vec<u8> },
     /// End every shell of a session, and so the session.
     EndSession { name: String },
+    /// From a window: the process it is of.
+    Window { pid: u32 },
+    /// Be told how the sessions and panes are, now and when that changes.
+    /// A client that asked for this does not keep the daemon running.
+    Watch,
+    /// Have the window that shows a pane go to it and come forward.
+    Focus { req: u32, pane: PaneId },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,8 +150,9 @@ pub enum ServerMsg {
     /// Another client moved a whole tab here: its panes, and the tab as
     /// [`ClientMsg::MoveTab`] gave it.
     AddedTab { panes: Vec<PaneInfo>, tab: Vec<u8> },
-    /// A pane became idle, busy or waiting.
-    Status { pane: PaneId, status: Status },
+    /// A pane became idle, busy or waiting, or its programs say
+    /// something else of their work.
+    Status { pane: PaneId, status: Status, activity: Activity },
     /// The answer to Sessions and RenameSession.
     Sessions { req: u32, sessions: Vec<SessionInfo> },
     /// The session this window shows was given a new name.
@@ -143,6 +165,12 @@ pub enum ServerMsg {
     /// To windows: a shell is waiting for the user in a session that no
     /// window shows. `what` is what it runs and where.
     Calling { session: String, what: String },
+    /// To a client that watches: every session and pane, whole.
+    State { sessions: Vec<Shown>, panes: Vec<PaneInfo> },
+    /// To a window: go to this pane of yours, and come to the front.
+    Show { pane: PaneId },
+    /// The answer to Focus: the processes of the windows that were asked.
+    Focused { req: u32, pids: Vec<u32> },
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -175,19 +203,36 @@ impl<'a> Reader<'a> {
     fn string(&mut self) -> io::Result<String> {
         String::from_utf8(self.sized()?.to_vec()).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "text is not UTF-8"))
     }
+    fn activity(&mut self) -> io::Result<Activity> {
+        let (kind, percent) = (self.take(1)?[0], self.take(1)?[0].min(100));
+        let progress = match kind {
+            1 => Some(Progress::Percent(percent)),
+            2 => Some(Progress::Failed(percent)),
+            3 => Some(Progress::Unknown),
+            4 => Some(Progress::Paused(percent)),
+            _ => None,
+        };
+        let (told, code) = (self.take(1)?[0] != 0, self.u32()? as i32);
+        Ok(Activity { progress, exit: told.then_some(code), message: self.string()? })
+    }
+    /// A count, then that many numbers.
+    fn numbers(&mut self) -> io::Result<Vec<u32>> {
+        (0..self.u32()?).map(|_| self.u32()).collect()
+    }
     fn panes(&mut self) -> io::Result<Vec<PaneInfo>> {
         let mut panes = Vec::new();
         while !self.0.is_empty() {
             let (id, cols, rows, status) = (self.u64()?, self.u16()?, self.u16()?, Status::from_u8(self.take(1)?[0]));
             let (title, label, cwd, session) = (self.string()?, self.string()?, self.string()?, self.string()?);
-            panes.push(PaneInfo { id, cols, rows, title, status, label, cwd, session });
+            let (about, activity) = (self.string()?, self.activity()?);
+            panes.push(PaneInfo { id, cols, rows, title, status, label, cwd, session, activity, about });
         }
         Ok(panes)
     }
     fn sessions(&mut self) -> io::Result<Vec<SessionInfo>> {
         let mut sessions = Vec::new();
         while !self.0.is_empty() {
-            sessions.push(SessionInfo { name: self.string()?, panes: self.u32()?, windows: self.u32()?, status: Status::from_u8(self.take(1)?[0]), about: self.string()?, idle: self.u32()?, shells: self.strings()?, screen: self.string()? });
+            sessions.push(SessionInfo { name: self.string()?, panes: self.u32()?, windows: self.u32()?, status: Status::from_u8(self.take(1)?[0]), about: self.string()?, idle: self.u32()?, shells: self.strings()?, screen: self.string()?, pids: self.numbers()? });
         }
         Ok(sessions)
     }
@@ -206,9 +251,30 @@ fn put_panes(p: &mut Vec<u8>, panes: &[PaneInfo]) {
         p.extend(pane.cols.to_le_bytes());
         p.extend(pane.rows.to_le_bytes());
         p.push(pane.status as u8);
-        for text in [&pane.title, &pane.label, &pane.cwd, &pane.session] {
+        for text in [&pane.title, &pane.label, &pane.cwd, &pane.session, &pane.about] {
             put_string(p, text);
         }
+        put_activity(p, &pane.activity);
+    }
+}
+
+fn put_activity(p: &mut Vec<u8>, activity: &Activity) {
+    p.extend(match activity.progress {
+        None => [0, 0],
+        Some(Progress::Percent(n)) => [1, n],
+        Some(Progress::Failed(n)) => [2, n],
+        Some(Progress::Unknown) => [3, 0],
+        Some(Progress::Paused(n)) => [4, n],
+    });
+    p.push(activity.exit.is_some() as u8);
+    p.extend((activity.exit.unwrap_or(0) as u32).to_le_bytes());
+    put_string(p, &activity.message);
+}
+
+fn put_numbers(p: &mut Vec<u8>, numbers: &[u32]) {
+    p.extend((numbers.len() as u32).to_le_bytes());
+    for n in numbers {
+        p.extend(n.to_le_bytes());
     }
 }
 
@@ -247,6 +313,16 @@ impl ClientMsg {
             ClientMsg::EndSession { name } => {
                 p.extend(name.as_bytes());
                 22
+            }
+            ClientMsg::Window { pid } => {
+                p.extend(pid.to_le_bytes());
+                25
+            }
+            ClientMsg::Watch => 26,
+            ClientMsg::Focus { req, pane } => {
+                p.extend(req.to_le_bytes());
+                p.extend(pane.to_le_bytes());
+                27
             }
             ClientMsg::Spawn { req, cols, rows, command, cwd, label, session } => {
                 p.extend(req.to_le_bytes());
@@ -323,6 +399,9 @@ impl ClientMsg {
             22 => ClientMsg::EndSession { name: r.text()? },
             23 => ClientMsg::Move { pane: r.u64()?, session: r.text()? },
             24 => ClientMsg::MoveTab { panes: (0..r.u32()?).map(|_| r.u64()).collect::<io::Result<_>>()?, session: r.string()?, tab: r.rest() },
+            25 => ClientMsg::Window { pid: r.u32()? },
+            26 => ClientMsg::Watch,
+            27 => ClientMsg::Focus { req: r.u32()?, pane: r.u64()? },
             2 => ClientMsg::Attach { pane: r.u64()? },
             3 => ClientMsg::Input { pane: r.u64()?, bytes: r.rest() },
             4 => ClientMsg::Resize { pane: r.u64()?, cols: r.u16()?, rows: r.u16()?, cell_w: r.u16()?, cell_h: r.u16()? },
@@ -354,6 +433,7 @@ impl ServerMsg {
                         put_string(&mut p, shell);
                     }
                     put_string(&mut p, &session.screen);
+                    put_numbers(&mut p, &session.pids);
                 }
                 30
             }
@@ -366,6 +446,24 @@ impl ServerMsg {
                 32
             }
             ServerMsg::Raise => 33,
+            ServerMsg::State { sessions, panes } => {
+                p.extend((sessions.len() as u32).to_le_bytes());
+                for session in sessions {
+                    put_string(&mut p, &session.name);
+                    put_numbers(&mut p, &session.pids);
+                }
+                put_panes(&mut p, panes);
+                37
+            }
+            ServerMsg::Show { pane } => {
+                p.extend(pane.to_le_bytes());
+                38
+            }
+            ServerMsg::Focused { req, pids } => {
+                p.extend(req.to_le_bytes());
+                put_numbers(&mut p, pids);
+                39
+            }
             ServerMsg::Calling { session, what } => {
                 put_string(&mut p, session);
                 put_string(&mut p, what);
@@ -436,9 +534,10 @@ impl ServerMsg {
                 put_string(&mut p, cwd);
                 18
             }
-            ServerMsg::Status { pane, status } => {
+            ServerMsg::Status { pane, status, activity } => {
                 p.extend(pane.to_le_bytes());
                 p.push(*status as u8);
+                put_activity(&mut p, activity);
                 19
             }
         };
@@ -468,7 +567,13 @@ impl ServerMsg {
             16 => ServerMsg::Text { req: r.u32()?, text: r.text()? },
             17 => ServerMsg::Panes { req: r.u32()?, panes: r.panes()? },
             18 => ServerMsg::Added { pane: r.u64()?, cols: r.u16()?, rows: r.u16()?, label: r.string()?, cwd: r.string()? },
-            19 => ServerMsg::Status { pane: r.u64()?, status: Status::from_u8(r.take(1)?[0]) },
+            19 => ServerMsg::Status { pane: r.u64()?, status: Status::from_u8(r.take(1)?[0]), activity: r.activity()? },
+            37 => {
+                let sessions = (0..r.u32()?).map(|_| Ok(Shown { name: r.string()?, pids: r.numbers()? })).collect::<io::Result<_>>()?;
+                ServerMsg::State { sessions, panes: r.panes()? }
+            }
+            38 => ServerMsg::Show { pane: r.u64()? },
+            39 => ServerMsg::Focused { req: r.u32()?, pids: r.numbers()? },
             other => return Err(unknown(other)),
         })
     }
@@ -526,15 +631,18 @@ mod tests {
             ClientMsg::MoveTab { panes: vec![], session: String::new(), tab: vec![] },
             ClientMsg::List { req: 10 },
             ClientMsg::Scrollback { lines: 50_000 },
+            ClientMsg::Window { pid: 4120 },
+            ClientMsg::Watch,
+            ClientMsg::Focus { req: 13, pane: 3 },
         ];
         for m in client {
             let (ty, p) = m.encode();
             assert_eq!(ClientMsg::decode(ty, &p).unwrap(), m);
         }
         let server = [
-            ServerMsg::Hello { version: VERSION, session: "1".into(), layout: vec![1, 2, 3], pending_tabs: vec![vec![4, 5], vec![], vec![6]], panes: vec![PaneInfo { id: 1, cols: 80, rows: 24, title: "pwsh".into(), status: Status::Busy, label: "fix-login".into(), cwd: r"C:\work".into(), session: "1".into() }, PaneInfo { id: 9, cols: 200, rows: 60, title: String::new(), status: Status::Idle, label: String::new(), cwd: String::new(), session: "work".into() }] },
+            ServerMsg::Hello { version: VERSION, session: "1".into(), layout: vec![1, 2, 3], pending_tabs: vec![vec![4, 5], vec![], vec![6]], panes: vec![PaneInfo { id: 1, cols: 80, rows: 24, title: "pwsh".into(), status: Status::Busy, label: "fix-login".into(), cwd: r"C:\work".into(), session: "1".into(), ..Default::default() }, PaneInfo { id: 9, cols: 200, rows: 60, title: String::new(), status: Status::Idle, label: String::new(), cwd: String::new(), session: "work".into(), ..Default::default() }] },
             ServerMsg::Hello { version: VERSION, session: String::new(), layout: vec![], pending_tabs: vec![], panes: vec![] },
-            ServerMsg::Sessions { req: 11, sessions: vec![SessionInfo { name: "1".into(), panes: 3, windows: 1, status: Status::Waiting, about: "nvim in notes".into(), idle: 0, shells: vec!["nvim in notes".into(), "cmd.exe".into()], screen: "$ ls\na  b".into() }, SessionInfo { name: "work".into(), panes: 0, windows: 0, status: Status::Idle, about: String::new(), idle: 4000, shells: Vec::new(), screen: String::new() }] },
+            ServerMsg::Sessions { req: 11, sessions: vec![SessionInfo { name: "1".into(), panes: 3, windows: 1, status: Status::Waiting, about: "nvim in notes".into(), idle: 0, shells: vec!["nvim in notes".into(), "cmd.exe".into()], screen: "$ ls\na  b".into(), pids: vec![4120, 7] }, SessionInfo { name: "work".into(), panes: 0, windows: 0, status: Status::Idle, about: String::new(), idle: 4000, shells: Vec::new(), screen: String::new(), pids: Vec::new() }] },
             ServerMsg::Sessions { req: 12, sessions: vec![] },
             ServerMsg::Renamed { name: "work".into() },
             ServerMsg::Taken { session: "work".into() },
@@ -546,11 +654,16 @@ mod tests {
             ServerMsg::Output { pane: 4, bytes: vec![0, 255, 27] },
             ServerMsg::Exited { pane: 4 },
             ServerMsg::Text { req: 9, text: "prompt> \u{11f}".into() },
-            ServerMsg::Panes { req: 10, panes: vec![PaneInfo { id: 2, cols: 80, rows: 24, title: "top \u{2014} 1".into(), status: Status::Waiting, label: String::new(), cwd: String::new(), session: "work".into() }] },
-            ServerMsg::Status { pane: 2, status: Status::Waiting },
+            ServerMsg::Panes { req: 10, panes: vec![PaneInfo { id: 2, cols: 80, rows: 24, title: "top \u{2014} 1".into(), status: Status::Waiting, session: "work".into(), ..Default::default() }] },
+            ServerMsg::Status { pane: 2, status: Status::Waiting, activity: Activity { progress: Some(Progress::Paused(40)), message: "Needs you".into(), exit: None } },
+            ServerMsg::Status { pane: 2, status: Status::Idle, activity: Activity { progress: Some(Progress::Unknown), message: String::new(), exit: Some(-1) } },
+            ServerMsg::State { sessions: vec![Shown { name: "work".into(), pids: vec![4120] }, Shown::default()], panes: vec![PaneInfo { id: 2, about: "cargo in app".into(), activity: Activity { progress: Some(Progress::Failed(9)), message: String::new(), exit: Some(101) }, ..Default::default() }, PaneInfo { id: 3, activity: Activity { progress: Some(Progress::Percent(100)), ..Default::default() }, ..Default::default() }] },
+            ServerMsg::State { sessions: vec![], panes: vec![] },
+            ServerMsg::Show { pane: 2 },
+            ServerMsg::Focused { req: 13, pids: vec![4120] },
             ServerMsg::Added { pane: 5, cols: 100, rows: 30, label: "fix-login".into(), cwd: r"C:\work".into() },
             ServerMsg::Added { pane: 5, cols: 100, rows: 30, label: String::new(), cwd: String::new() },
-            ServerMsg::AddedTab { panes: vec![PaneInfo { id: 2, cols: 80, rows: 24, title: "top".into(), status: Status::Busy, label: String::new(), cwd: "/work".into(), session: "work".into() }], tab: b"{}".to_vec() },
+            ServerMsg::AddedTab { panes: vec![PaneInfo { id: 2, cols: 80, rows: 24, title: "top".into(), status: Status::Busy, label: String::new(), cwd: "/work".into(), session: "work".into(), ..Default::default() }], tab: b"{}".to_vec() },
             ServerMsg::AddedTab { panes: vec![], tab: vec![] },
             ServerMsg::ReplayPart { pane: 4, bytes: b"\x1b[2J".to_vec() },
         ];

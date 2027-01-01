@@ -191,7 +191,7 @@ check = true
 #   move-tab          (none)            rename-tab        (none)
 #   tab-list          (none)            # searchable list of open tabs
 #   vertical-tabs     (none)            scroll-bottom     (none)
-#   copy-directory    (none)
+#   copy-directory    (none)            vi-mode           ctrl+shift+space
 #   focus-mode        f11
 #                                       next-prompt       ctrl+shift+pagedown
 #   zoom-pane         ctrl+shift+z      increase-font-size  ctrl+equal
@@ -201,6 +201,20 @@ check = true
 # the match before, Shift+Enter or Down to the one after, Escape closes.
 # Holding Ctrl underlines the web or mail link under the pointer and shows
 # where it leads; a click opens it.
+#
+# The vi mode moves a cursor through the pane and its history by keys, to
+# select and copy; nothing is typed into the shell meanwhile.
+#   h j k l, arrows   by a character or a row    0 ^ $      in the line
+#   w b e, W B E      by words                   gg G       oldest, newest
+#   f F t T, then ; , to a character             { }        to blank lines
+#   Ctrl+U Ctrl+D     half a page                H M L      in the view
+#   Ctrl+B Ctrl+F     a page                     zt zz zb   move the view
+#   Ctrl+Y Ctrl+E     a row
+#   v V Ctrl+V        select text, lines, a block; o goes to its other end
+#   y, Enter, Ctrl+C  copy what is selected and leave; yy or Y copies a line
+#   / ?               search towards newer or older text, n N for the next
+#   Escape            end the selection, then the mode; q and i leave too
+# A number before a key repeats it (3w, 2yy).
 #
 # "alt+left" = "none"
 # "ctrl+alt+left" = "focus-left"

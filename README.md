@@ -21,7 +21,8 @@ builds, but has hardly been tried.
 - **Terminal.** Tabs and split panes, scrollback search, links opened with
   Ctrl+click, and going from one prompt to the next. Bash, zsh, fish,
   nushell, PowerShell and cmd tell Beacon where they are, so a new pane
-  opens in the directory of the one you are in.
+  opens in the directory of the one you are in. A vi mode
+  (Ctrl+Shift+Space) selects, searches and copies by keys.
 - **Sessions.** With "Keep shells running" on, a small daemon holds your
   shells when the window closes, and the next window brings them back.
   Sessions are named, listed, switched by key, and can start from a
@@ -150,6 +151,13 @@ The settings file location depends on your system.
 | Linux | `~/.config/beacon/config.toml` |
 
 `config.example.toml` describes every setting and every shortcut.
+
+Another program can give Beacon its colours, without a change to your
+settings: it writes `theme.toml` into the same folder, with what the
+settings have under `[theme]` (and a `[palette]` table for the sixteen text
+colours). They stand over the theme chosen, and single colours you set
+yourself stand over them. Beacon takes them as soon as the file is written,
+and its own theme again when the file is gone.
 
 ## Releasing
 

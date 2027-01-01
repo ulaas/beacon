@@ -3,9 +3,9 @@
 //! can look at and type into them.
 
 use crate::os::Listener;
-use crate::protocol::{ATTACH_AUTO, ATTACH_NEW, ClientMsg, MAX_FRAME, PaneId, PaneInfo, ServerMsg, SessionInfo, VERSION, read_frame, write_frame};
+use crate::protocol::{ATTACH_AUTO, ATTACH_NEW, ClientMsg, MAX_FRAME, PaneId, PaneInfo, ServerMsg, SessionInfo, Shown, VERSION, read_frame, write_frame};
 use beacon_pty::{Pty, SpawnOptions};
-use beacon_vt::{Status, Terminal, status::Tracker};
+use beacon_vt::{Status, Terminal, status::{Activity, Tracker}};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -39,6 +39,8 @@ const TEXT_MAX: usize = 16 << 20;
 const LAYOUT_MAX: usize = 8 << 20;
 const TAB_MAX: usize = 1 << 20;
 const PENDING_MAX: usize = 32;
+/// How soon after one another a client that watches is told of changes.
+const WATCH_EVERY: Duration = Duration::from_millis(250);
 /// The longest name or directory a pane is started with.
 const WORDS_MAX: usize = 4096;
 /// Empties a terminal that has shown a pane before, scrollback too, so
@@ -117,6 +119,8 @@ struct Pane {
     tracker: Tracker,
     /// The status clients were last told.
     status: Status,
+    /// What they were last told its programs say.
+    activity: Activity,
     label: String,
     cwd: String,
     session: SessionId,
@@ -257,6 +261,14 @@ struct Daemon {
     sessions: Vec<Session>,
     /// The session each window shows. Clients that are not windows are not here.
     windows: HashMap<ClientId, SessionId>,
+    /// The processes of the windows, as they told them.
+    pids: HashMap<ClientId, u32>,
+    /// The clients that watch: when each was last told, and what.
+    watching: HashMap<ClientId, Option<(Instant, Vec<u8>)>>,
+    /// Whether a client other than those that watch has come and gone.
+    served: bool,
+    /// Where clients find this daemon, for the shells to know.
+    pipe: String,
     next_session: SessionId,
     leaves: u64,
     next_pane: PaneId,
@@ -314,6 +326,41 @@ impl Daemon {
         newest.or_else(|| self.sessions.iter().max_by_key(|s| s.left).map(|s| s.id)).unwrap_or_else(|| self.new_session(None))
     }
 
+    /// The processes of the windows that show `session`.
+    fn pids_on(&self, session: SessionId) -> Vec<u32> {
+        let mut pids: Vec<u32> = self.windows.iter().filter(|(_, s)| **s == session).filter_map(|(window, _)| self.pids.get(window).copied()).collect();
+        pids.sort_unstable();
+        pids
+    }
+
+    /// Tell the clients that watch how things are, where that is not
+    /// what they were last told. One that has yet to read what it was
+    /// sent is told later, and then of how things are by then.
+    fn tell_watching(&mut self) {
+        let now = Instant::now();
+        let due: Vec<ClientId> = self
+            .watching
+            .iter()
+            .filter(|(_, told)| told.as_ref().is_none_or(|(at, _)| now.duration_since(*at) >= WATCH_EVERY))
+            .filter(|(client, _)| self.clients.all.get(client).is_some_and(|out| out.waiting.all.load(Relaxed) == 0))
+            .map(|(client, _)| *client)
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        let mut panes: Vec<PaneInfo> = self.panes.iter().map(|(id, p)| self.info(*id, p)).collect();
+        panes.sort_by_key(|p| p.id);
+        let sessions = self.sessions.iter().map(|s| Shown { name: s.name.clone(), pids: self.pids_on(s.id) }).collect();
+        let frame = ServerMsg::State { sessions, panes }.encode();
+        for client in due {
+            let told = self.watching.get(&client).and_then(|told| told.as_ref());
+            if told.is_none_or(|(_, state)| *state != frame.1) {
+                self.clients.push(client, frame.clone(), false);
+                self.watching.insert(client, Some((now, frame.1.clone())));
+            }
+        }
+    }
+
     /// Forget sessions with no panes that no window shows.
     fn prune(&mut self) {
         let (panes, windows) = (&self.panes, &self.windows);
@@ -338,6 +385,7 @@ impl Daemon {
                     idle: s.since.elapsed().as_secs().min(u32::MAX as u64) as u32,
                     shells: shells.into_iter().filter(|s| !s.is_empty()).take(12).collect(),
                     screen,
+                    pids: self.pids_on(s.id),
                 }
             })
             .collect()
@@ -345,10 +393,19 @@ impl Daemon {
 
     fn spawn(&mut self, cols: u16, rows: u16, command: &str, cwd: String, label: String, session: SessionId) -> io::Result<PaneId> {
         let (cols, rows) = (cols.max(2), rows.max(1));
+        let id = self.next_pane;
         let mut pty = Pty::spawn(&SpawnOptions {
             command_line: command.into(),
             cwd: (!cwd.is_empty()).then(|| cwd.clone().into()),
-            env: vec![("TERM".into(), "xterm-256color".into()), ("COLORTERM".into(), "truecolor".into())],
+            env: vec![
+                ("TERM".into(), "xterm-256color".into()),
+                ("COLORTERM".into(), "truecolor".into()),
+                // For a script to say which pane it is in, and to reach
+                // the daemon that has it: see `beacon ctl`.
+                ("BEACON_PANE".into(), id.to_string()),
+                ("BEACON_SESSION".into(), self.session_name(session)),
+                ("BEACON_PIPE".into(), self.pipe.clone()),
+            ],
             cols,
             rows,
         })?;
@@ -356,7 +413,6 @@ impl Daemon {
         let input = Input::new(pty.take_writer().ok_or_else(|| io::Error::other("no pty writer"))?);
         let mut term = Terminal::new(cols, rows).map_err(io::Error::other)?;
         term.set_scrollback(self.scrollback);
-        let id = self.next_pane;
         self.next_pane += 1;
         let events = self.events.clone();
         std::thread::spawn(move || {
@@ -370,7 +426,7 @@ impl Daemon {
             }
             let _ = events.blocking_send(Event::Closed(id));
         });
-        self.panes.insert(id, Pane { pty, input, term, size: (cols, rows), watchers: Vec::new(), lagging: Vec::new(), tracker: Tracker::new(), status: Status::Idle, label, cwd, session, wrote: Instant::now() });
+        self.panes.insert(id, Pane { pty, input, term, size: (cols, rows), watchers: Vec::new(), lagging: Vec::new(), tracker: Tracker::new(), status: Status::Idle, activity: Activity::default(), label, cwd, session, wrote: Instant::now() });
         Ok(id)
     }
 
@@ -379,12 +435,14 @@ impl Daemon {
         let now = Instant::now();
         for (id, p) in &mut self.panes {
             let status = p.tracker.status(now);
-            if status != p.status {
+            let changed = status != p.status;
+            if changed || *p.tracker.activity() != p.activity {
                 p.status = status;
-                self.clients.everyone(&ServerMsg::Status { pane: *id, status });
+                p.activity = p.tracker.activity().clone();
+                self.clients.everyone(&ServerMsg::Status { pane: *id, status, activity: p.activity.clone() });
                 // Nobody is looking at a session no window shows: the
                 // windows there are hear that it wants the user.
-                if status == Status::Waiting && !self.windows.values().any(|s| *s == p.session) {
+                if changed && status == Status::Waiting && !self.windows.values().any(|s| *s == p.session) {
                     let session = self.sessions.iter().find(|s| s.id == p.session).map(|s| s.name.clone()).unwrap_or_default();
                     let calling = ServerMsg::Calling { session, what: p.running() };
                     for window in self.windows.keys() {
@@ -405,7 +463,7 @@ impl Daemon {
     }
 
     fn info(&self, id: PaneId, p: &Pane) -> PaneInfo {
-        PaneInfo { id, cols: p.size.0, rows: p.size.1, title: p.term.title().unwrap_or_default(), status: p.status, label: p.label.clone(), cwd: p.cwd.clone(), session: self.session_name(p.session) }
+        PaneInfo { id, cols: p.size.0, rows: p.size.1, title: p.term.title().unwrap_or_default(), status: p.status, label: p.label.clone(), cwd: p.cwd.clone(), session: self.session_name(p.session), activity: p.activity.clone(), about: p.running() }
     }
 
     /// The windows showing `session`, but for `client`.
@@ -479,6 +537,29 @@ impl Daemon {
                         let _ = p.pty.kill();
                     }
                 }
+            }
+            ClientMsg::Window { pid } => {
+                if self.windows.contains_key(&client) {
+                    self.pids.insert(client, pid);
+                }
+            }
+            ClientMsg::Watch => {
+                self.watching.insert(client, None);
+            }
+            ClientMsg::Focus { req, pane } => {
+                let answer = match self.panes.get(&pane).map(|p| p.session) {
+                    None => ServerMsg::Error { req, message: format!("there is no pane {pane}") },
+                    Some(session) => match self.others_on(session, client) {
+                        windows if windows.is_empty() => ServerMsg::Error { req, message: format!("no window shows session {}, which has pane {pane}", self.session_name(session)) },
+                        windows => {
+                            for window in windows {
+                                self.send(window, ServerMsg::Show { pane });
+                            }
+                            ServerMsg::Focused { req, pids: self.pids_on(session) }
+                        }
+                    },
+                };
+                self.send(client, answer);
             }
             ClientMsg::Scrollback { lines } => {
                 self.scrollback = lines as usize;
@@ -640,6 +721,8 @@ impl Daemon {
             Event::Client(id, Some(msg)) => self.handle(id, msg),
             Event::Client(id, None) => {
                 self.clients.all.remove(&id);
+                self.pids.remove(&id);
+                self.served |= self.watching.remove(&id).is_none();
                 for p in self.panes.values_mut() {
                     p.watchers.retain(|c| *c != id);
                     p.lagging.retain(|c| *c != id);
@@ -700,13 +783,13 @@ fn about(shells: impl Iterator<Item = String>) -> String {
 }
 
 /// Serve clients on the pipe `pipe` until there is nothing left to
-/// serve: no shells and no clients. Fails at once if another daemon
+/// serve: no shells, and no clients but those that only watch. Fails at once if another daemon
 /// already owns the pipe.
 pub async fn serve(pipe: &str) -> io::Result<()> {
     let mut server = Listener::bind(pipe)?;
     let (events, mut inbox) = mpsc::channel(EVENTS_MAX);
-    let mut d = Daemon { panes: HashMap::new(), clients: Clients::default(), sessions: Vec::new(), windows: HashMap::new(), next_session: 1, leaves: 0, next_pane: 1, scrollback: 10_000, events: events.clone() };
-    let (mut next_client, mut served) = (1u64, false);
+    let mut d = Daemon { panes: HashMap::new(), clients: Clients::default(), sessions: Vec::new(), windows: HashMap::new(), pids: HashMap::new(), watching: HashMap::new(), served: false, pipe: pipe.to_string(), next_session: 1, leaves: 0, next_pane: 1, scrollback: 10_000, events: events.clone() };
+    let mut next_client = 1u64;
     let (started, mut accept_from) = (Instant::now(), Instant::now());
     // A pseudo-terminal does not always close its output when the shell
     // exits (ConPTY never does; elsewhere a program left running keeps it
@@ -723,6 +806,7 @@ pub async fn serve(pipe: &str) -> io::Result<()> {
                 }
                 d.sync_status(); // busy panes go idle as time passes
                 d.catch_up();
+                d.tell_watching();
             }
             // After a connection that failed, the next is taken a moment later.
             connected = server.accept(), if Instant::now() >= accept_from => {
@@ -738,7 +822,6 @@ pub async fn serve(pipe: &str) -> io::Result<()> {
                 let (mut r, mut w) = tokio::io::split(stream);
                 let id = next_client;
                 next_client += 1;
-                served = true;
                 let (frames, mut outbox) = mpsc::unbounded_channel::<(Frame, bool)>();
                 let (gone, let_go) = oneshot::channel::<()>();
                 let waiting = Arc::new(Waiting::default());
@@ -782,7 +865,7 @@ pub async fn serve(pipe: &str) -> io::Result<()> {
             }
         }
         d.clients.drop_stalled();
-        if d.panes.is_empty() && d.clients.all.is_empty() && (served || started.elapsed() > IDLE_START) {
+        if d.panes.is_empty() && d.clients.all.keys().all(|c| d.watching.contains_key(c)) && (d.served || started.elapsed() > IDLE_START) {
             return Ok(());
         }
     }

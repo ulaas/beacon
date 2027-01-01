@@ -193,6 +193,7 @@ fn windows_terminal_action(command: &serde_json::Value) -> Option<&'static str> 
         "resetFontSize" => "reset-font-size",
         "scrollUpPage" => "scroll-page-up",
         "scrollDownPage" => "scroll-page-down",
+        "markMode" => "vi-mode",
         "quit" | "closeWindow" => "quit",
         "splitPane" => match word("split") {
             "down" | "horizontal" | "up" => "split-down",
@@ -297,6 +298,7 @@ fn alacritty_action(action: &str) -> Option<&'static str> {
     Some(match action {
         "Copy" => "copy",
         "Paste" => "paste",
+        "ToggleViMode" => "vi-mode",
         "IncreaseFontSize" => "increase-font-size",
         "DecreaseFontSize" => "decrease-font-size",
         "ResetFontSize" => "reset-font-size",

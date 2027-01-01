@@ -35,4 +35,4 @@ pub fn older_daemons() -> Vec<String> {
 pub fn end_daemon(pipe: &str) -> std::io::Result<()> {
     os::end_daemon(pipe)
 }
-pub use protocol::{ATTACH_AUTO, ATTACH_NEW, PaneId, PaneInfo, SessionInfo};
+pub use protocol::{ATTACH_AUTO, ATTACH_NEW, PaneId, PaneInfo, SessionInfo, Shown};
