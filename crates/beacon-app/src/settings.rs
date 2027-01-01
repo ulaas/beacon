@@ -2624,7 +2624,7 @@ mod tests {
         assert_eq!(rig.click(Ctl::Reset(Slot::Slider(Slider::TabOpacity))), vec![unset(&["window", "tab-opacity"])]);
         rig.click(Ctl::ClearSearch);
         rig.click(Ctl::Page(Page::Terminal));
-        assert_eq!(rig.click(Ctl::Toggle(Toggle::Persist)), vec![set(&["session", "persist"], true)]);
+        assert_eq!(rig.click(Ctl::Toggle(Toggle::Persist)), vec![set(&["session", "persist"], false)]);
         assert!(rig.click(Ctl::Advanced(true)).is_empty());
         assert_eq!(rig.st.page, Page::Terminal);
         assert!(rig.st.order.contains(&Ctl::Toggle(Toggle::Updates)));

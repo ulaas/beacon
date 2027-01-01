@@ -182,7 +182,8 @@ gevrek's roadmap.
   (`beacon --take-over`, and by itself when a window of a new version
   finds an earlier daemon that no window is on). The daemons of 1.0.12
   and before cannot do it. Not yet seen in a real update.
-- 4.3 The session daemon on by default, once 4.1 and 4.2 hold.
+- 4.3 (the session daemon on by default) is done. A window closed with
+  nothing typed in it leaves no session behind.
 - 5.3 Sessions of another machine, over SSH.
 - 5.4 A single pane in a window of its own, for a window manager to tile.
 

@@ -101,11 +101,12 @@ impl LayoutTab {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct SessionConfig {
     /// Keep shells running in a background process when the window
-    /// closes, and bring them back in the next window.
+    /// closes, and bring them back in the next window. On unless it is
+    /// switched off.
     pub persist: bool,
     /// The daemon's pipe, when not the user's default one.
     #[serde(skip)]
@@ -116,6 +117,12 @@ pub struct SessionConfig {
     /// The session the window asks for, when the command line names one.
     #[serde(skip)]
     pub attach: Option<String>,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        SessionConfig { persist: true, pipe: None, kept: None, attach: None }
+    }
 }
 
 /// The shape of the terminal's cursor.

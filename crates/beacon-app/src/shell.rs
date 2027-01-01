@@ -5577,7 +5577,8 @@ mod tests {
         };
 
         // Two windows: a session each, a tab each.
-        let first = window(&pipe, beacon_mux::ATTACH_AUTO);
+        let mut first = window(&pipe, beacon_mux::ATTACH_AUTO);
+        first.paste("used"); // or it would go with its window
         let mut second = window(&pipe, beacon_mux::ATTACH_AUTO);
         assert_eq!((first.session_name(), first.tabs.len()), (Some("1"), 1));
         assert_eq!((second.session_name(), second.tabs.len()), (Some("2"), 1));

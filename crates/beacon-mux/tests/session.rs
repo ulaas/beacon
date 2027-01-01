@@ -577,3 +577,50 @@ fn the_last_words_of_a_client_are_heard() {
     drop(first);
     daemon.join().unwrap().unwrap();
 }
+
+/// A window opened and closed again leaves nothing behind; one that was
+/// used, or has a name, does.
+#[test]
+fn a_session_nobody_used_ends_with_its_window() {
+    let pipe = os::pipe("unused");
+    let daemon = {
+        let pipe = pipe.clone();
+        std::thread::spawn(move || beacon_mux::daemon::run(&pipe))
+    };
+    let mut stays = window(&pipe, "stays");
+    let opened = |attach: &str, shells: usize, type_into: &[u8]| {
+        let mut client = window(&pipe, attach);
+        let mut last = 0;
+        for _ in 0..shells {
+            client.spawn(os::SHELL, 80, 24);
+            last = loop {
+                if let Event::Spawned { pane, .. } = client.wait(Duration::from_secs(10)).expect("an answer") {
+                    break pane;
+                }
+            };
+        }
+        if !type_into.is_empty() {
+            client.input(last, type_into);
+        }
+        client.session.clone()
+    };
+    let used = opened(beacon_mux::ATTACH_NEW, 1, b"a");
+    let split = opened(beacon_mux::ATTACH_NEW, 2, b"");
+    let unused = opened(beacon_mux::ATTACH_NEW, 1, b"");
+    let answered = opened(beacon_mux::ATTACH_NEW, 1, b"\x1b[1;1R");
+    opened("named", 1, b"");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let have: Vec<String> = stays.sessions().unwrap().into_iter().map(|s| s.name).collect();
+        if have == ["stays", &used, &split, "named"] {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{have:?}, of which {unused} and {answered} were to go");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for name in [&used, &split, "named", "stays"] {
+        stays.end_session(name);
+    }
+    drop(stays);
+    daemon.join().unwrap().unwrap();
+}

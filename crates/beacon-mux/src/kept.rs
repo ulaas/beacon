@@ -145,8 +145,11 @@ impl File {
     }
 
     fn put(&self, bytes: &[u8]) -> io::Result<()> {
-        if let Some(dir) = self.path.parent() {
+        if let Some(dir) = self.path.parent().filter(|dir| !dir.is_dir()) {
             std::fs::create_dir_all(dir)?;
+            // This user's alone, whatever the process makes files as.
+            #[cfg(unix)]
+            std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
         }
         let fresh = self.path.with_extension(format!("new-{}", std::process::id()));
         let mut options = std::fs::OpenOptions::new();

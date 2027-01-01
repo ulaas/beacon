@@ -184,6 +184,9 @@ struct Pane {
     session: SessionId,
     /// When it last wrote anything.
     wrote: Instant,
+    /// Something was typed into it, or something other than a window
+    /// started it: it is not just there because a window was opened.
+    used: bool,
 }
 
 impl Pane {
@@ -440,6 +443,23 @@ impl Daemon {
         }
     }
 
+    /// End a session the last window has left, where there is nothing in
+    /// it to come back to: it was given no name, and the one shell it
+    /// began with was never used.
+    fn end_unused(&mut self, id: SessionId) {
+        let named = self.sessions.iter().find(|s| s.id == id).is_none_or(|s| s.name.parse::<u32>().is_err() || !s.lost.is_empty() || !s.pending.is_empty());
+        if named || self.windows.values().any(|w| *w == id) {
+            return;
+        }
+        let shells: Vec<PaneId> = self.panes.iter().filter(|(_, p)| p.session == id).map(|(pane, _)| *pane).collect();
+        if let [only] = shells[..]
+            && let Some(p) = self.panes.get(&only).filter(|p| !p.used)
+        {
+            self.asked.insert(only);
+            let _ = p.pty.kill();
+        }
+    }
+
     /// Begin with the sessions an earlier daemon had. Their shells keep
     /// their numbers, by which their layouts call them.
     fn bring_back(&mut self, sessions: Vec<kept::Session>) {
@@ -549,7 +569,7 @@ impl Daemon {
         term.set_scrollback(self.scrollback);
         self.next_pane += 1;
         let reading = Some(Reading::start(id, reader, self.events.clone()));
-        self.panes.insert(id, Pane { pty, reading, input, term, size: (cols, rows), watchers: Vec::new(), lagging: Vec::new(), tracker: Tracker::new(), status: Status::Idle, activity: Activity::default(), label, cwd, session, wrote: Instant::now() });
+        self.panes.insert(id, Pane { pty, reading, input, term, size: (cols, rows), watchers: Vec::new(), lagging: Vec::new(), tracker: Tracker::new(), status: Status::Idle, activity: Activity::default(), label, cwd, session, wrote: Instant::now(), used: false });
         Ok(id)
     }
 
@@ -723,6 +743,10 @@ impl Daemon {
                 };
                 let answer = match self.spawn(cols, rows, &command, cwd.clone(), label.clone(), session) {
                     Ok(pane) => {
+                        let window = self.windows.contains_key(&client);
+                        if let Some(p) = self.panes.get_mut(&pane) {
+                            p.used = !window || !label.is_empty();
+                        }
                         // The other windows on its session hear of it, and show it.
                         let size = self.panes[&pane].size;
                         for other in self.others_on(session, client) {
@@ -750,6 +774,8 @@ impl Daemon {
             ClientMsg::Input { pane, bytes } => {
                 if let Some(p) = self.panes.get_mut(&pane) {
                     p.tracker.input(&bytes, Instant::now());
+                    // (What a terminal answers by itself begins with an escape.)
+                    p.used |= !bytes.starts_with(b"\x1b");
                     p.input.write(pane, bytes);
                 }
             }
@@ -876,6 +902,7 @@ impl Daemon {
                         s.left = self.leaves;
                         s.since = SystemTime::now();
                     }
+                    self.end_unused(session);
                 }
                 self.prune();
             }
@@ -1018,7 +1045,7 @@ impl Daemon {
             let reading = Some(Reading::start(p.id, reader, self.events.clone()));
             let tracker = Tracker::going_on((p.marks, p.running, p.attention), activity.clone());
             self.next_pane = self.next_pane.max(p.id + 1);
-            self.panes.insert(p.id, Pane { pty, reading, input: Input::new(writer), term, size: (cols, rows), watchers: Vec::new(), lagging: Vec::new(), tracker, status: Status::Idle, activity, label: p.label, cwd: p.cwd, session, wrote: Instant::now() });
+            self.panes.insert(p.id, Pane { pty, reading, input: Input::new(writer), term, size: (cols, rows), watchers: Vec::new(), lagging: Vec::new(), tracker, status: Status::Idle, activity, label: p.label, cwd: p.cwd, session, wrote: Instant::now(), used: true });
         }
         Ok(())
     }
@@ -1081,6 +1108,7 @@ async fn serve_from(pipe: &str, keep: Option<&Path>, given: Option<Given>) -> io
     let mut d = Daemon { panes: HashMap::new(), clients: Clients::default(), sessions: Vec::new(), windows: HashMap::new(), pids: HashMap::new(), watching: HashMap::new(), served: false, greeted: HashSet::new(), pipe: pipe.to_string(), next_session: 1, leaves: 0, next_pane: 1, scrollback: 10_000, events: events.clone(), file: None, asked: HashSet::new(), unasked: None, leaving: None };
     let resumed = given.is_some();
     let was = given.as_ref().and_then(|(state, _)| state.file.clone());
+    let heard_at = given.as_ref().map(|(state, _)| state.pipe.clone()).filter(|there| there != pipe);
     let mut server = match (bound, given) {
         (Some(server), _) => server,
         (None, Some((state, screens))) => {
@@ -1107,6 +1135,12 @@ async fn serve_from(pipe: &str, keep: Option<&Path>, given: Option<Given>) -> io
         }
         (None, None) => unreachable!("there is a pipe or there are shells"),
     };
+    // Nobody is at the earlier one's socket any more.
+    if cfg!(unix)
+        && let Some(there) = heard_at.filter(|there| !os::listening(there))
+    {
+        let _ = std::fs::remove_file(there);
+    }
     // (Only once the pipe is this daemon's: another's file is not to be read.)
     if let Some(dir) = keep {
         let (file, sessions) = kept::File::open(dir, VERSION, |version| os::listening(&os::pipe_of(version)));

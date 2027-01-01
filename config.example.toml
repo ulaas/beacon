@@ -107,7 +107,8 @@ bell = "flash"
 [session]
 # Keep shells running in a background process when the window closes, and
 # bring them back, with their screens, tabs and splits, in the next window.
-# Closing a tab or pane still ends its shell. `beacon --end-sessions` ends
+# With false they end with their window. Closing a tab or pane ends its
+# shell either way, and so does closing a window in which nothing was typed. `beacon --end-sessions` ends
 # them all, and any that an earlier version of Beacon left running.
 #
 # Sessions outlast a restart of the computer as well: each comes back with
@@ -129,7 +130,7 @@ bell = "flash"
 # running, and "Move this tab to a session" sends a tab, with its shells
 # as they are, to another. When a shell wants you in a session no window
 # shows, the windows that are open say so.
-persist = false
+persist = true
 
 # A session can start with tabs of its own. A new session of this name,
 # from the list of sessions or `beacon --session api`, opens these tabs;
