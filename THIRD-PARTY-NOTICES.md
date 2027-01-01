@@ -19,6 +19,14 @@ from, the work of others listed here, each under its own licence.
   schemes it comes with, so that importing its settings can bring them
   over.
 
+## Ideas
+
+- **ratspace** (<https://github.com/orhun/ratspace>), a programmable
+  Wayland desktop around a terminal multiplexer, by Orhun Parmaksız, MIT
+  or Apache-2.0. The vi mode, the work on sessions and the status of what
+  runs in a pane were planned after a look at it. None of its code is in
+  Beacon, so its licence asks for nothing; it is named because it is owed.
+
 ## Rust crates
 
 The program links the crates named in `Cargo.lock`. `deny.toml` lists the

@@ -12,7 +12,7 @@ shader effects.
 
 Beacon is developed fully with AI, with a hint of human taste.
 
-Beacon is at version 1.0.1. Windows is where it is used and
+Beacon is at version 1.0.18. Windows is where it is used and
 tested most. Linux builds and runs, with parts still to come. macOS
 builds, but has hardly been tried.
 
