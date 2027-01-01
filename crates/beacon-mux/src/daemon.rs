@@ -796,10 +796,25 @@ impl Daemon {
                 }
             }
             ClientMsg::Move { pane, session } => {
-                let Some(name) = named(&session).filter(|_| self.panes.contains_key(&pane)) else { return };
-                let to = self.session_id(name).unwrap_or_else(|| self.new_session(Some(name)));
+                let Some(from) = self.panes.get(&pane).map(|p| p.session) else { return };
+                let to = match named(&session) {
+                    Some(name) => self.session_id(name).unwrap_or_else(|| self.new_session(Some(name))),
+                    None if session.trim() == ATTACH_NEW => self.new_session(None),
+                    None => return,
+                };
+                if from == to {
+                    return; // it is there already
+                }
+                // A window that did not ask for this lets go of the pane too.
+                let mut left = self.others_on(from, client);
+                for window in &left {
+                    self.clients.send(*window, &ServerMsg::Left { pane });
+                }
+                left.push(client);
                 let Some(p) = self.panes.get_mut(&pane) else { return };
                 p.session = to;
+                p.watchers.retain(|c| !left.contains(c));
+                p.lagging.retain(|c| !left.contains(c));
                 p.watchers.retain(|c| *c != client);
                 p.lagging.retain(|c| *c != client);
                 let added = ServerMsg::Added { pane, cols: p.size.0, rows: p.size.1, label: p.label.clone(), cwd: p.cwd.clone() };

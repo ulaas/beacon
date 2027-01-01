@@ -53,7 +53,7 @@ impl Launch {
         // A program's window is for that program: it brings back no
         // earlier session, and leaves none behind.
         if launch.command.is_some() {
-            while let Some(at) = own.iter().position(|a| a == "--session" || a == "--persist") {
+            while let Some(at) = own.iter().position(|a| a == "--session" || a == "--pane" || a == "--persist") {
                 own.drain(at..(at + 2).min(own.len()));
             }
             own.extend(["--persist".into(), "off".into()]);
@@ -104,7 +104,7 @@ mod tests {
 
     #[test]
     fn a_command_has_no_session() {
-        assert_eq!(take(&["--session", "work", "--persist", "on", "--", "top"]).1, ["--persist", "off"]);
+        assert_eq!(take(&["--session", "work", "--pane", "3", "--persist", "on", "--", "top"]).1, ["--persist", "off"]);
         assert_eq!(take(&["--session", "work"]).1, ["--session", "work"]);
         // Nothing to run is a window as usual.
         assert_eq!(take(&["-e"]), (Launch::default(), vec![]));

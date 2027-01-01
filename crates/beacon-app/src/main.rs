@@ -7,6 +7,8 @@
 //!
 //!   beacon --settings <page>       open the settings with the window, on that page (appearance, colours, ...)
 //!   beacon --session <name>        a window on the session of that name, made if there is none
+//!   beacon --pane <id>             a window without bars for that pane alone, which leaves the
+//!     window that showed it; where it has one already, that one comes forward
 //!   beacon --profile <name>        a window with the settings of that profile (see profiles.rs)
 //!   beacon -e <program> [args]     a window that runs that program and closes when it ends
 //!     [--app-id <id>] [--title <title>] [--working-directory <dir>]   for launchers; also without -e
@@ -23,6 +25,7 @@
 //! default location. These flags override the file:
 //!   --vertical-tabs             open the workspace sidebar
 //!   --no-status-bar             hide the terminal status bar
+//!   --focus-mode                nothing but the terminal in the window (F11 shows the rest)
 //!   --opacity 0.0..1.0           window and terminal background opacity
 //!   --tab-opacity 0.0..1.0       opacity of the active tab's highlight
 //!   --backdrop none|mica|acrylic|tabbed   what the OS draws behind it (Windows 11)
@@ -49,6 +52,7 @@ mod launch;
 #[cfg(target_os = "macos")]
 mod macos;
 mod mcp;
+mod pane_window;
 mod panes;
 mod profiles;
 mod import;
@@ -1045,6 +1049,14 @@ impl App {
                     g.shell.move_tab(&name);
                 }
             }
+            Action::PaneWindow => {
+                if let Some(pane) = g.shell.pane_for_window() {
+                    shell::allow_foreground();
+                    if let Err(e) = pane_window::start(pane, &self.args) {
+                        g.shell.notify(&format!("Could not open a window for the pane: {e}"), true);
+                    }
+                }
+            }
             Action::StartLayout(n) => g.shell.start_layout(n),
             Action::GoWaiting => g.shell.go_waiting(),
             Action::RenameTab => g.shell.prompt_tab_name(None),
@@ -1881,6 +1893,10 @@ fn apply_flags(config: &mut Config, args: &[String]) {
         over("window.status-bar", "--no-status-bar");
         config.window.status_bar = false;
     }
+    if args.iter().any(|a| a == "--focus-mode") {
+        over("window.focus-mode", "--focus-mode");
+        config.window.focus_mode = true;
+    }
     if let Some(v) = get("--opacity").and_then(|s| s.parse().ok()).filter(|v: &f32| v.is_finite()) {
         over("window.opacity", "--opacity");
         config.window.opacity = v;
@@ -2080,6 +2096,18 @@ fn main() {
         }
         return;
     }
+    // A window for one pane is one on the session that pane gets for itself.
+    let args = match flag(&args, "--pane") {
+        None => args,
+        Some(pane) => match pane_window::open(&pane, args) {
+            Ok(Some(args)) => args,
+            Ok(None) => return, // the window it has came forward
+            Err(e) => {
+                eprintln!("beacon: {e}");
+                std::process::exit(1);
+            }
+        },
+    };
     let get = |name: &str| flag(&args, name);
     // Before any thread is started: what runs in this window's shells
     // finds the settings the window was given.

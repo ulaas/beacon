@@ -10,7 +10,7 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Bumped whenever the messages change incompatibly.
-pub const VERSION: u32 = 11;
+pub const VERSION: u32 = 12;
 
 /// Largest payload either side accepts, and so the largest either sends.
 pub const MAX_FRAME: usize = 64 << 20;
@@ -107,8 +107,10 @@ pub enum ClientMsg {
     Sessions { req: u32 },
     /// Give the session `name` the name `to`. Answered as Sessions is.
     RenameSession { req: u32, name: String, to: String },
-    /// Put a pane into the session of this name, made if there is none.
-    /// The window sending this lets go of the pane.
+    /// Put a pane into the session of this name, made if there is none,
+    /// or with [`ATTACH_NEW`] into a new one. The window sending this lets
+    /// go of the pane; another that shows it is told with
+    /// [`ServerMsg::Left`].
     Move { pane: PaneId, session: String },
     /// Put the panes of one tab into the session of this name, made if
     /// there is none, all at once. `tab` is the window's own account of
@@ -186,6 +188,9 @@ pub enum ServerMsg {
     /// To windows: another daemon is about to have the shells, on the
     /// pipe `to`. When this one goes, look there.
     Moving { to: String },
+    /// To a window: another client moved this pane of yours to another
+    /// session. Its shell runs on there.
+    Left { pane: PaneId },
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -487,6 +492,10 @@ impl ServerMsg {
                 p.extend(pane.to_le_bytes());
                 38
             }
+            ServerMsg::Left { pane } => {
+                p.extend(pane.to_le_bytes());
+                41
+            }
             ServerMsg::Focused { req, pids } => {
                 p.extend(req.to_le_bytes());
                 put_numbers(&mut p, pids);
@@ -610,6 +619,7 @@ impl ServerMsg {
             38 => ServerMsg::Show { pane: r.u64()? },
             39 => ServerMsg::Focused { req: r.u32()?, pids: r.numbers()? },
             40 => ServerMsg::Moving { to: r.text()? },
+            41 => ServerMsg::Left { pane: r.u64()? },
             other => return Err(unknown(other)),
         })
     }
@@ -697,6 +707,7 @@ mod tests {
             ServerMsg::State { sessions: vec![Shown { name: "work".into(), pids: vec![4120] }, Shown::default()], panes: vec![PaneInfo { id: 2, about: "cargo in app".into(), activity: Activity { progress: Some(Progress::Failed(9)), message: String::new(), exit: Some(101) }, ..Default::default() }, PaneInfo { id: 3, activity: Activity { progress: Some(Progress::Percent(100)), ..Default::default() }, ..Default::default() }] },
             ServerMsg::State { sessions: vec![], panes: vec![] },
             ServerMsg::Show { pane: 2 },
+            ServerMsg::Left { pane: 2 },
             ServerMsg::Moving { to: "/run/beacon.sock".into() },
             ServerMsg::Focused { req: 13, pids: vec![4120] },
             ServerMsg::Added { pane: 5, cols: 100, rows: 30, label: "fix-login".into(), cwd: r"C:\work".into() },

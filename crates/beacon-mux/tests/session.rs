@@ -330,7 +330,9 @@ fn a_tab_moves_whole() {
         let refused = from.spawn_wait_to(os::SHELL, 80, 24, "", "", bad).expect_err(bad);
         assert!(refused.to_string().contains("name"), "{bad:?}: {refused}");
         to.move_tab(&[a, b], bad, b"nowhere");
-        to.move_pane(a, bad);
+        if bad != beacon_mux::ATTACH_NEW {
+            to.move_pane(a, bad); // (a pane may go to a new session)
+        }
     }
     assert_eq!(to.list().unwrap().iter().map(|p| p.id).collect::<Vec<_>>(), vec![a, b], "nothing moved to a session that cannot be");
     let c = from.spawn_wait_to(os::SHELL, 80, 24, "", "", "  later ").unwrap();

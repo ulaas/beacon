@@ -196,6 +196,7 @@ check = true
 #   last-session      ctrl+shift+l      detach            (none)
 #   move-tab          (none)            rename-tab        (none)
 #   tab-list          (none)            # searchable list of open tabs
+#   pane-window       (none)            # the pane gets a window of its own
 #   vertical-tabs     (none)            scroll-bottom     (none)
 #   copy-directory    (none)            vi-mode           ctrl+shift+space
 #   focus-mode        f11

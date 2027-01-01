@@ -108,6 +108,12 @@ To start new windows in Focus mode, enable **Settings → Appearance →
 Workspace → Launch in Focus mode**, or set `focus-mode = true` under
 `[window]`. Change F11 in **Settings → Shortcuts → Focus mode**.
 
+**Move this pane to a window of its own**, in the command palette, takes the
+focused pane out of its window and opens one for it alone, in Focus mode, for
+a window manager to place. What runs in it runs on. `beacon --pane <id>` does
+the same for any pane `beacon ctl list` tells of. To bring the pane back,
+choose **Move this tab to a session** in its window, which then closes.
+
 Drag a tab onto another tab to reorder them, and middle-click a tab to
 close it. Click the panel icon at the
 top left to move tabs into a sidebar. The active tab expands to show its

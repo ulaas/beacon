@@ -285,6 +285,8 @@ pub enum Action {
     /// one under the name typed.
     MoveTabTo(usize),
     MoveTabNew,
+    /// Give the focused pane a window of its own.
+    PaneWindow,
     /// Start the session the layout at this place in the config describes.
     StartLayout(usize),
     /// Go to a session where a shell is waiting for the user.
@@ -1779,11 +1781,25 @@ impl Shell {
         // Letting go of the tab ends nothing: its shells are the daemon's.
         self.tabs.remove(self.active);
         self.active = self.active.min(self.tabs.len().saturating_sub(1));
-        if self.tabs.is_empty() {
+        // A window of one pane, without bars, was there for that pane.
+        if self.tabs.is_empty() && !self.focus_mode {
             self.new_tab(None);
         }
         self.save_layout();
         self.notify(&format!("Moved the tab to session {name}."), false);
+    }
+
+    /// The number the daemon has for the focused pane, for it to get a
+    /// window of its own. Says why where it cannot have one.
+    pub fn pane_for_window(&mut self) -> Option<u64> {
+        let pane = self.tabs.get(self.active).and_then(|tab| tab.session()).and_then(|s| s.remote_id()).filter(|_| self.keep_shells);
+        if pane.is_none() {
+            self.notify("Only shells kept running in the background can have a window of their own.", true);
+        } else if self.tabs.iter().map(|tab| tab.tree.len()).sum::<usize>() == 1 {
+            self.notify("This pane has the window to itself already.", false);
+            return None;
+        }
+        pane
     }
 
     /// Show the session at `index` of the list last asked for.
@@ -1903,6 +1919,11 @@ impl Shell {
             if let Event::Show { pane } = &event {
                 self.go_to_pane(*pane);
                 self.raise = true;
+                continue;
+            }
+            // A pane went to another session, where its shell runs on.
+            if let Event::Left { pane } = &event {
+                self.let_go(*pane);
                 continue;
             }
             // A shell wants the user in a session nobody is looking at.
@@ -2172,22 +2193,37 @@ impl Shell {
         }
     }
 
+    /// Close a pane, and end its shell.
     fn remove_pane(&mut self, tab_index: usize, id: PaneId) {
-        let Some(tab) = self.tabs.get_mut(tab_index) else { return };
+        if let Some(pane) = self.take_pane(tab_index, id) {
+            pane.session.kill();
+        }
+    }
+
+    /// Show the daemon's pane `id` no more, and leave its shell running.
+    fn let_go(&mut self, id: u64) {
+        let found = self.tabs.iter().enumerate().find_map(|(i, tab)| tab.tree.leaves().iter().find(|(_, _, pane)| pane.session.remote_id() == Some(id)).map(|(pane, _, _)| (i, *pane)));
+        if let Some((index, pane)) = found {
+            self.take_pane(index, pane);
+        }
+    }
+
+    /// Take a pane out of its tab, which goes with its last one.
+    fn take_pane(&mut self, tab_index: usize, id: PaneId) -> Option<PaneState> {
+        let tab = self.tabs.get_mut(tab_index)?;
         tab.zoomed = false;
         if tab.focus == id
             && let Some(next) = [Move::Left, Move::Up, Move::Right, Move::Down].into_iter().find_map(|m| tab.tree.neighbor(id, m))
         {
             tab.focus = next; // focus goes to a neighbour
         }
-        if let Some(pane) = tab.tree.remove(id) {
-            pane.session.kill();
-        }
+        let taken = tab.tree.remove(id);
         if tab.tree.is_empty() {
             self.close_tab(tab_index);
         } else if tab.tree.get(tab.focus).is_none() {
             tab.focus = tab.tree.first().unwrap_or(id);
         }
+        taken
     }
 
     pub fn toggle_zoom(&mut self) {
@@ -3958,6 +3994,7 @@ impl Shell {
             more.push(("Previous session".into(), Action::PrevSession));
             more.push(("Last session".into(), Action::LastSession));
             more.push(("Move this tab to a session\u{2026}".into(), Action::MoveTab));
+            more.push(("Move this pane to a window of its own".into(), Action::PaneWindow));
         }
         if let Some(name) = self.calling.first() {
             more.push((format!("Go to the waiting session: {name}"), Action::GoWaiting));
@@ -5418,6 +5455,50 @@ mod tests {
         assert_eq!((shell.active, shell.tabs[0].session().and_then(|s| s.remote_id())), (0, Some(asked)));
         assert!(!shell.tabs[0].zoomed, "the other half no longer hides it");
 
+        drop(shell);
+        script.end_session("work");
+        drop(script);
+        daemon.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_pane_taken_elsewhere_leaves_its_window_and_runs_on() {
+        use std::time::{Duration, Instant};
+        let pipe = crate::testing::pipe("shell-left");
+        let daemon = {
+            let pipe = pipe.clone();
+            std::thread::spawn(move || beacon_mux::daemon::run(&pipe))
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !beacon_mux::listening(&pipe) {
+            assert!(Instant::now() < deadline, "no daemon");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut shell = window(&pipe, "work");
+        assert_eq!(shell.pane_for_window(), None, "it is alone in its window");
+        let stays = shell.tabs[0].session().and_then(|s| s.remote_id()).unwrap();
+        shell.split(crate::panes::Dir::Right);
+        let goes = shell.pane_for_window().unwrap();
+        assert_ne!(goes, stays);
+
+        let mut script = beacon_mux::Client::connect(&pipe, None, std::sync::Arc::new(|| {})).unwrap();
+        script.move_pane(goes, beacon_mux::ATTACH_NEW);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while shell.tabs[0].tree.len() != 1 {
+            assert!(Instant::now() < deadline, "the window kept the pane");
+            shell.pump();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(shell.tabs[0].session().and_then(|s| s.remote_id()), Some(stays), "the other has the focus");
+        let now: Vec<_> = script.list().unwrap().into_iter().map(|p| (p.id, p.session)).collect();
+        assert_eq!(now, [(stays, "work".to_string()), (goes, "1".to_string())]);
+
+        // A window without bars is there for its pane, and goes with it.
+        let mut bare = window(&pipe, "1");
+        bare.toggle_focus_mode();
+        bare.move_tab("work");
+        assert!(bare.tabs.is_empty());
+        drop(bare);
         drop(shell);
         script.end_session("work");
         drop(script);

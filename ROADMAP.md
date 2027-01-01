@@ -185,7 +185,9 @@ gevrek's roadmap.
 - 4.3 (the session daemon on by default) is done. A window closed with
   nothing typed in it leaves no session behind.
 - 5.3 Sessions of another machine, over SSH.
-- 5.4 A single pane in a window of its own, for a window manager to tile.
+- 5.4 (a single pane in a window of its own, for a window manager to
+  tile) is done: `beacon --pane <id>`, and "Move this pane to a window of
+  its own" in the command palette.
 
 ## Later
 

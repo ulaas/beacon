@@ -62,6 +62,9 @@ pub enum Event {
     State { sessions: Vec<Shown>, panes: Vec<PaneInfo> },
     /// Go to this pane of this window, and come forward.
     Show { pane: PaneId },
+    /// Another client moved this pane of this window to another session,
+    /// where its shell runs on.
+    Left { pane: PaneId },
     /// An answer to [`Client::focus`].
     Focused { req: u32, pids: Vec<u32> },
     /// The daemon is about to go away, and another to have its shells,
@@ -327,6 +330,7 @@ impl Client {
                             ServerMsg::Raise => Event::Raise,
                             ServerMsg::State { sessions, panes } => Event::State { sessions, panes },
                             ServerMsg::Show { pane } => Event::Show { pane },
+                            ServerMsg::Left { pane } => Event::Left { pane },
                             ServerMsg::Focused { req, pids } => Event::Focused { req, pids },
                             ServerMsg::Moving { to } => Event::Moving { to },
                             ServerMsg::Calling { session, what } => Event::Calling { session, what },
@@ -496,7 +500,9 @@ impl Client {
     }
 
     /// Put a pane into the session `session`, made if there is none by
-    /// that name. This client hears no more of the pane.
+    /// that name, or into a new one for [`crate::ATTACH_NEW`]. This client
+    /// hears no more of the pane; another window that shows it gets an
+    /// [`Event::Left`].
     pub fn move_pane(&self, pane: PaneId, session: &str) {
         self.send(ClientMsg::Move { pane, session: session.into() });
     }
