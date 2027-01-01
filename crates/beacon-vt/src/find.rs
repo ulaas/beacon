@@ -1,7 +1,7 @@
 //! Finding things in a terminal: a search through the screen and its
 //! history, and the link under a cell.
 
-use crate::{Error, Result, Terminal, sys};
+use crate::{Error, Result, Terminal, sys, vi::Place};
 use std::ffi::c_void;
 use std::ptr;
 use std::time::{Duration, Instant};
@@ -85,6 +85,56 @@ impl Search {
         unsafe { sys::ghostty_search_select_prev(self.raw) == sys::GHOSTTY_SUCCESS }
     }
 
+    /// Where the selected match starts, in the screen with its history.
+    fn selected_place(&self, term: &Terminal) -> Option<Place> {
+        let mut selected = sys::GhosttySelection::default();
+        if !self.get(sys::GHOSTTY_SEARCH_DATA_SELECTED_MATCH, &mut selected) {
+            return None;
+        }
+        let (a, b) = (term.screen_place(&selected.start)?, term.screen_place(&selected.end)?);
+        Some(if (a.1, a.0) <= (b.1, b.0) { a } else { b })
+    }
+
+    /// Select the match nearest to a place towards older text, or newer,
+    /// of those found so far, and bring it into view; from the other end
+    /// where there is none that way. Returns where it starts.
+    pub fn beside(&mut self, term: &Terminal, from: Place, older: bool) -> Option<Place> {
+        let total = self.total();
+        if total == 0 || (self.selected().is_none() && !self.older()) {
+            return None;
+        }
+        let order = |(x, y): Place| (y, x);
+        // (Counted from the newest. Past the last one it would go round.)
+        let mut index = self.selected()?;
+        let mut at = self.selected_place(term)?;
+        if older {
+            while index > 0 && order(at) < order(from) {
+                self.newer();
+                (index, at) = (self.selected()?, self.selected_place(term)?);
+            }
+            while index + 1 < total && order(at) >= order(from) {
+                self.older();
+                (index, at) = (self.selected()?, self.selected_place(term)?);
+            }
+            if order(at) >= order(from) {
+                self.older();
+            }
+        } else {
+            while index + 1 < total && order(at) > order(from) {
+                self.older();
+                (index, at) = (self.selected()?, self.selected_place(term)?);
+            }
+            while index > 0 && order(at) <= order(from) {
+                self.newer();
+                (index, at) = (self.selected()?, self.selected_place(term)?);
+            }
+            if order(at) <= order(from) {
+                self.newer();
+            }
+        }
+        self.selected_place(term)
+    }
+
     /// The matches showing in the viewport, as runs of cells, and those
     /// of them that belong to the selected match. Call after
     /// [`Search::advance`], before the terminal changes again.
@@ -160,11 +210,14 @@ impl Terminal {
     /// for a cell that only keeps the place of a wide character beside
     /// it: it holds no text of its own.
     fn cell_char(&self, x: u16, y: u16) -> Option<(char, bool)> {
-        let Some(at) = self.viewport_ref(x, y) else { return Some((' ', false)) };
+        self.viewport_ref(x, y).map_or(Some((' ', false)), |at| self.char_at(&at))
+    }
+
+    pub(crate) fn char_at(&self, at: &sys::GhosttyGridRef) -> Option<(char, bool)> {
         let (mut cell, mut wide): (sys::GhosttyCell, sys::GhosttyCellWide) = (0, sys::GHOSTTY_CELL_WIDE_NARROW);
         // SAFETY: both are written as the types they are read as here.
         unsafe {
-            if sys::ghostty_grid_ref_cell(&at, &mut cell) == sys::GHOSTTY_SUCCESS {
+            if sys::ghostty_grid_ref_cell(at, &mut cell) == sys::GHOSTTY_SUCCESS {
                 sys::ghostty_cell_get(cell, sys::GHOSTTY_CELL_DATA_WIDE, &mut wide as *mut _ as *mut c_void);
             }
         }
@@ -172,7 +225,7 @@ impl Terminal {
             return None;
         }
         let (mut buf, mut n) = ([0u32; 8], 0usize);
-        unsafe { sys::ghostty_grid_ref_graphemes(&at, buf.as_mut_ptr(), buf.len(), &mut n) };
+        unsafe { sys::ghostty_grid_ref_graphemes(at, buf.as_mut_ptr(), buf.len(), &mut n) };
         let c = if n == 0 { ' ' } else { char::from_u32(buf[0]).filter(|c| !c.is_control()).unwrap_or(' ') };
         Some((c, wide == sys::GHOSTTY_CELL_WIDE_WIDE))
     }
@@ -190,10 +243,13 @@ impl Terminal {
 
     /// Whether the line of row `y` of the viewport goes on in the next row.
     fn row_wraps(&self, y: u16) -> bool {
-        let Some(at) = self.viewport_ref(0, y) else { return false };
+        self.viewport_ref(0, y).is_some_and(|at| self.wraps_at(&at))
+    }
+
+    pub(crate) fn wraps_at(&self, at: &sys::GhosttyGridRef) -> bool {
         let (mut row, mut wraps): (sys::GhosttyRow, bool) = (0, false);
         unsafe {
-            sys::ghostty_grid_ref_row(&at, &mut row) == sys::GHOSTTY_SUCCESS && sys::ghostty_row_get(row, sys::GHOSTTY_ROW_DATA_WRAP, &mut wraps as *mut bool as *mut c_void) == sys::GHOSTTY_SUCCESS && wraps
+            sys::ghostty_grid_ref_row(at, &mut row) == sys::GHOSTTY_SUCCESS && sys::ghostty_row_get(row, sys::GHOSTTY_ROW_DATA_WRAP, &mut wraps as *mut bool as *mut c_void) == sys::GHOSTTY_SUCCESS && wraps
         }
     }
 

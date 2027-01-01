@@ -3,7 +3,7 @@
 //!   beacon                       interactive window
 //!   beacon --snapshot out.png    headless: render one frame of the whole window and save it
 //!     [--cmd "<command line>"] [--wait-ms N] [--size WxH] [--tabs N] [--active N]
-//!     [--hover X,Y] [--shader on|off] [--feed file] [--palette "query"] [--settings page] [--scroll rows] [--select c1,r1,c2,r2] [--split rdhjkl] [--scale N]
+//!     [--hover X,Y] [--shader on|off] [--feed file] [--palette "query"] [--settings page] [--scroll rows] [--select c1,r1,c2,r2] [--vi keys] [--split rdhjkl] [--scale N]
 //!
 //!   beacon --settings <page>       open the settings with the window, on that page (appearance, colours, ...)
 //!   beacon --session <name>        a window on the session of that name, made if there is none
@@ -60,7 +60,7 @@ mod update;
 mod watchdog;
 
 use beacon_render::Renderer;
-use beacon_vt::{KeyAction, KeyInput, mods};
+use beacon_vt::{KeyAction, KeyInput, mods, vi::ViKey};
 use panes::{Dir, Move};
 use shell::{Action, EditKey, Shell};
 use config::Config;
@@ -310,6 +310,13 @@ fn snapshot(a: SnapshotArgs) {
         println!("selected: {:?}", s.term.selection_text());
     }
     let args: Vec<String> = std::env::args().collect();
+    // Keys typed in the vi mode.
+    if let Some(keys) = flag(&args, "--vi") {
+        shell.toggle_vi();
+        for c in keys.chars() {
+            shell.vi_key(ViKey::Char(c));
+        }
+    }
     if let Some(words) = flag(&args, "--find") {
         shell.open_find();
         shell.text(&words);
@@ -602,6 +609,38 @@ fn edit_key(key: &Key) -> Option<EditKey> {
         Key::Named(NamedKey::Delete) => Some(EditKey::Delete),
         _ => None,
     }
+}
+
+/// A key as the vi mode takes it. `bound`: a shortcut has it, which goes
+/// first but for the mode's own keys with Ctrl.
+fn vi_key(event: &winit::event::KeyEvent, modifiers: ModifiersState, bound: bool) -> Option<ViKey> {
+    if modifiers == ModifiersState::CONTROL
+        && let Key::Character(text) = event.key_without_modifiers()
+        && let Some(c) = text.chars().next().map(|c| c.to_ascii_lowercase())
+        && beacon_vt::vi::CTRL_KEYS.contains(c)
+    {
+        return Some(ViKey::Ctrl(c));
+    }
+    if bound {
+        return None;
+    }
+    // (AltGr is Ctrl and Alt on Windows, and types characters.)
+    if let Some(c) = typed(event).filter(|_| modifiers.control_key() == modifiers.alt_key() && !modifiers.super_key()).and_then(|text| text.chars().next()) {
+        return Some(ViKey::Char(c));
+    }
+    Some(match event.logical_key {
+        Key::Named(NamedKey::ArrowLeft) => ViKey::Left,
+        Key::Named(NamedKey::ArrowRight) => ViKey::Right,
+        Key::Named(NamedKey::ArrowUp) => ViKey::Up,
+        Key::Named(NamedKey::ArrowDown) => ViKey::Down,
+        Key::Named(NamedKey::Home) => ViKey::Home,
+        Key::Named(NamedKey::End) => ViKey::End,
+        Key::Named(NamedKey::PageUp) => ViKey::PageUp,
+        Key::Named(NamedKey::PageDown) => ViKey::PageDown,
+        Key::Named(NamedKey::Enter) => ViKey::Enter,
+        Key::Named(NamedKey::Escape) => ViKey::Escape,
+        _ => return None,
+    })
 }
 
 /// Which edge or corner of a borderless window the pointer is on, for
@@ -908,6 +947,7 @@ impl App {
             }
             Action::ToggleSidebar => g.shell.toggle_agents(),
             Action::Find => g.shell.open_find(),
+            Action::ViMode => g.shell.toggle_vi(),
             Action::FindOlder => g.shell.find_step(true),
             Action::FindNewer => g.shell.find_step(false),
             Action::FindClose => g.shell.close_find(),
@@ -1476,6 +1516,20 @@ impl App {
                     }
                     g.window.request_redraw();
                     return;
+                }
+                if g.shell.vi_active() && event.state == ElementState::Pressed {
+                    // Its keys go before the shortcuts with the same ones
+                    // (Ctrl+V); other shortcuts work, and nothing is typed.
+                    if let Some(key) = vi_key(&event, self.modifiers, bound.is_some()) {
+                        if let Some(text) = g.shell.vi_key(key) {
+                            copy_text(&text);
+                        }
+                        g.window.request_redraw();
+                        return;
+                    }
+                    if bound.is_none() {
+                        return;
+                    }
                 }
                 if let Some(action) = bound {
                     self.perform(el, action);

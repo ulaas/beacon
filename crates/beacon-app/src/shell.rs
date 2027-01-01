@@ -11,6 +11,7 @@ use crate::agent;
 use crate::settings::{self, Edit, Settings};
 use beacon_pty::{Pty, SpawnOptions};
 use beacon_vt::Status;
+use beacon_vt::vi::{Vi, ViAnswer, ViKey, ViSelect};
 use beacon_render::{CursorInputs, Font, Instance, PaneDraw, PaneSurface, Painter, Renderer};
 use beacon_ui::{self as ui, El, Frame, Id, TextInput};
 use beacon_vt::{KeyAction, KeyEncoder, KeyInput, MouseAction, MouseButton, MouseEncoder, MouseGeometry, MouseInput, RenderState, SelectGeometry, SelectPoint, Terminal, mods, sys};
@@ -188,6 +189,8 @@ pub enum Action {
     ScrollPageDown,
     PrevPrompt,
     NextPrompt,
+    /// Move a cursor through the focused pane by keys, or stop that.
+    ViMode,
     SplitRight,
     SplitDown,
     /// Close the focused pane, and its tab if it was the last one.
@@ -400,6 +403,19 @@ pub struct Session {
     label: String,
     /// The directory the shell was started in; empty for Beacon's own.
     cwd: String,
+    /// The vi mode, while it is on.
+    vi: Option<Vi>,
+}
+
+/// Write output to a terminal. In the vi mode the text in view stays where
+/// it is, and another screen ends the mode.
+fn feed(term: &mut Terminal, vi: &mut Option<Vi>, bytes: &[u8]) {
+    let Some(mode) = vi else { return term.write(bytes) };
+    mode.hold(term, |term| term.write(bytes));
+    if !mode.holds(term) {
+        *vi = None;
+        term.clear_selection();
+    }
 }
 
 /// Where a session's shell runs.
@@ -475,7 +491,7 @@ impl Session {
         let mut term = Terminal::new(grid.0, grid.1).map_err(std::io::Error::other)?;
         apply_terminal(&mut term, opts);
         term.write(theme_colors(theme).as_bytes());
-        Ok(Session { term, frame: RenderState::new().map_err(std::io::Error::other)?, keys: KeyEncoder::new().map_err(std::io::Error::other)?, mouse: MouseEncoder::new().map_err(std::io::Error::other)?, link, writer, grid, tracker: Default::default(), status: Status::Idle, label: String::new(), cwd: String::new() })
+        Ok(Session { term, frame: RenderState::new().map_err(std::io::Error::other)?, keys: KeyEncoder::new().map_err(std::io::Error::other)?, mouse: MouseEncoder::new().map_err(std::io::Error::other)?, link, writer, grid, tracker: Default::default(), status: Status::Idle, label: String::new(), cwd: String::new(), vi: None })
     }
 
     /// The daemon's id for this session's pane, if it lives there.
@@ -509,7 +525,7 @@ impl Session {
         if let Link::Local { rx, .. } = &self.link {
             let now = std::time::Instant::now();
             while let Ok(chunk) = rx.try_recv() {
-                self.term.write(&chunk);
+                feed(&mut self.term, &mut self.vi, &chunk);
                 self.tracker.output(&chunk, now);
                 any = true;
             }
@@ -585,12 +601,13 @@ impl Session {
             return;
         }
         match event {
-            Event::Output { bytes, .. } => self.term.write(bytes),
+            Event::Output { bytes, .. } => feed(&mut self.term, &mut self.vi, bytes),
             Event::Replay { cols, rows, bytes, .. } => {
                 // Rebuild at the size the daemon has; the next
                 // frame fits the pane and tells the daemon.
                 let _ = self.term.resize(*cols, *rows, cell.0, cell.1);
                 self.grid = (*cols, *rows);
+                self.vi = None; // the screen is made anew
                 self.term.write(bytes);
                 self.term.write(theme_colors(theme).as_bytes());
             }
@@ -2509,6 +2526,9 @@ impl Shell {
             && left
             && let Some(at) = at
         {
+            if let Some(vi) = &mut s.vi {
+                vi.click(&mut s.term, at.col, at.row);
+            }
             s.term.select_press(at, now);
             self.selecting = true;
         }
@@ -2598,11 +2618,19 @@ impl Shell {
     pub fn close_find(&mut self) {
         if let Some(pane) = self.tabs.get_mut(self.active).and_then(|t| t.tree.get_mut(t.focus)) {
             pane.find = None;
+            // Back to where the search was begun from.
+            if let Some(vi) = &pane.session.vi {
+                vi.follow(&mut pane.session.term);
+            }
         }
     }
 
     /// Go to the match before the selected one (`older`) or after it.
     pub fn find_step(&mut self, older: bool) {
+        if self.vi_active() {
+            self.vi_match(older);
+            return;
+        }
         if let Some(find) = self.tabs.get_mut(self.active).and_then(|t| t.find_mut()) {
             find.fresh = false;
             let _ = if older { find.search.older() } else { find.search.newer() };
@@ -2619,12 +2647,17 @@ impl Shell {
 
     /// Handle a key while the search bar is open.
     pub fn find_key(&mut self, key: EditKey, shift: bool) {
-        let Some(find) = self.tabs.get_mut(self.active).and_then(|t| t.find_mut()) else { return };
         match key {
             EditKey::Escape => return self.close_find(),
+            EditKey::Enter if self.vi_active() => return self.vi_found(),
             EditKey::Enter => return self.find_step(!shift),
             EditKey::Up => return self.find_step(true),
             EditKey::Down => return self.find_step(false),
+            _ => {}
+        }
+        let Some(find) = self.tabs.get_mut(self.active).and_then(|t| t.find_mut()) else { return };
+        match key {
+            EditKey::Escape | EditKey::Enter | EditKey::Up | EditKey::Down => return,
             EditKey::Left => return find.input.left(),
             EditKey::Right => return find.input.right(),
             EditKey::Home => return find.input.home(),
@@ -2633,6 +2666,101 @@ impl Shell {
             EditKey::Delete => find.input.delete(),
         }
         self.find_changed();
+    }
+
+    // ------------------------------------------------------------ vi mode
+
+    /// Whether the focused pane is in the vi mode.
+    pub fn vi_active(&self) -> bool {
+        self.tabs.get(self.active).and_then(|t| t.session()).is_some_and(|s| s.vi.is_some())
+    }
+
+    /// Begin the vi mode in the focused pane, or leave it.
+    pub fn toggle_vi(&mut self) {
+        if self.vi_active() {
+            return self.leave_vi();
+        }
+        if let Some(s) = self.active_session() {
+            s.term.clear_selection();
+            s.vi = Some(Vi::new(&s.term));
+        }
+    }
+
+    /// Back to the live screen, without the selection and the search.
+    fn leave_vi(&mut self) {
+        let Some(pane) = self.tabs.get_mut(self.active).and_then(|t| t.tree.get_mut(t.focus)) else { return };
+        if pane.session.vi.take().is_some() {
+            pane.find = None;
+            pane.session.term.clear_selection();
+            pane.session.term.scroll_to_bottom();
+        }
+    }
+
+    /// A key in the vi mode. Returns what is to be copied, if anything.
+    pub fn vi_key(&mut self, key: ViKey) -> Option<String> {
+        let s = self.active_session()?;
+        match s.vi.as_mut()?.press(&mut s.term, key) {
+            ViAnswer::Stay => {}
+            ViAnswer::Leave => self.leave_vi(),
+            ViAnswer::Copy => {
+                let text = self.selection_text();
+                self.leave_vi();
+                return text;
+            }
+            ViAnswer::Find => {
+                self.open_find();
+                // A new search, not the last one's words.
+                if let Some(find) = self.tabs.get_mut(self.active).and_then(|t| t.find_mut()) {
+                    find.input = TextInput::default();
+                }
+                self.find_changed();
+            }
+            ViAnswer::Match { older } => {
+                self.vi_match(older);
+            }
+        }
+        None
+    }
+
+    /// Put the cursor at the match nearest to it. False for none.
+    fn vi_match(&mut self, older: bool) -> bool {
+        let Some(pane) = self.tabs.get_mut(self.active).and_then(|t| t.tree.get_mut(t.focus)) else { return false };
+        let (Some(find), Some(vi), term) = (&mut pane.find, &mut pane.session.vi, &mut pane.session.term) else { return false };
+        find.done = find.search.advance(std::time::Duration::from_millis(250));
+        let Some(at) = find.search.beside(term, vi.place(term), older) else { return false };
+        find.fresh = false;
+        vi.go(term, at);
+        true
+    }
+
+    /// The words to search for are typed: go to the match, and have the
+    /// keys move the cursor again.
+    fn vi_found(&mut self) {
+        let older = self.tabs.get(self.active).and_then(|t| t.session()).and_then(|s| s.vi.as_ref()).is_none_or(Vi::older);
+        if self.vi_match(older) {
+            self.find_release();
+        }
+    }
+
+    /// The name of the mode, at the foot of the pane.
+    fn vi_tree(&self) -> Option<El> {
+        let (s, t, rect) = (self.scale, &self.theme, self.pane_rect);
+        let vi = self.tabs.get(self.active)?.session()?.vi.as_ref()?;
+        let name = match vi.selecting() {
+            None => "VI",
+            Some(ViSelect::Characters) => "VI \u{2022} SELECT",
+            Some(ViSelect::Lines) => "VI \u{2022} SELECT LINES",
+            Some(ViSelect::Block) => "VI \u{2022} SELECT BLOCK",
+        };
+        let typed = vi.typed();
+        let mut label = ui::row().h(24.0 * s).pad(9.0 * s, 0.0).gap(8.0 * s).bg(t.panel).radius(5.0 * s).border(1.0, t.accent);
+        if !typed.is_empty() {
+            label = label.child(ui::text(typed, 11.5 * s, t.text_dim));
+        }
+        label = label.child(ui::text(name, 11.5 * s, t.text));
+        let below = (self.size.1 as f32 - rect.y - rect.h).max(0.0) + 8.0 * s;
+        let right = (self.size.0 as f32 - rect.x - rect.w).max(0.0) + 18.0 * s;
+        Some(ui::col().child(ui::spacer()).child(ui::row().child(ui::spacer()).child(label).child(El::default().w(right))).child(El::default().h(below)))
     }
 
     /// The search bar, at the top right of the focused pane.
@@ -2693,6 +2821,7 @@ impl Shell {
     }
 
     pub fn clear_selection(&mut self) {
+        self.leave_vi(); // copied: done with, too
         if let Some(s) = self.active_session() {
             s.term.clear_selection();
         }
@@ -2807,8 +2936,11 @@ impl Shell {
             let _ = self.settings_key(None, Default::default(), None, Some(&text.replace(['\r', '\n'], " ")));
         } else if self.finding() {
             self.find_text(text.lines().next().unwrap_or_default());
-        } else if let Some(s) = self.active_session() {
-            s.paste(text);
+        } else {
+            self.leave_vi();
+            if let Some(s) = self.active_session() {
+                s.paste(text);
+            }
         }
     }
 
@@ -3717,6 +3849,7 @@ impl Shell {
             ("New agent\u{2026}", Action::NewAgent),
             ("Review agents\u{2019} changes", Action::Review),
             ("Find in this pane\u{2026}", Action::Find),
+            (if self.vi_active() { "Leave vi mode" } else { "Vi mode: move, select and copy by keys" }, Action::ViMode),
             ("Go to the previous prompt", Action::PrevPrompt),
             ("Go to the next prompt", Action::NextPrompt),
             ("Sessions\u{2026}", Action::Sessions),
@@ -3793,6 +3926,11 @@ impl Shell {
             let _ = self.settings_key(None, Default::default(), None, Some(text));
         } else if self.finding() {
             self.find_text(text);
+        } else if self.vi_active() {
+            // (A command more than a letter long comes key by key.)
+            if let Some(c) = text.chars().next() {
+                self.vi_key(ViKey::Char(c));
+            }
         } else if let Some(s) = self.active_session() {
             s.text(text);
         }
@@ -4301,11 +4439,18 @@ impl Shell {
                 let rows = ((rect.h - 2.0 * pad) / m.h).floor().max(1.0) as u16;
                 pane.session.resize((cols, rows), (m.w as u32, m.h as u32));
                 pane.drawn = false;
+                self.painter.show_cursor = pane.session.vi.is_none();
                 // The search catches up before the frame is taken, since
                 // going to a match can scroll the pane.
                 if let Some(find) = &mut pane.find {
                     find.done = find.search.advance(std::time::Duration::from_millis(4));
-                    if find.fresh && find.search.total() > 0 {
+                    if let Some(vi) = pane.session.vi.as_ref().filter(|_| find.fresh) {
+                        // The nearest one to the cursor, which is known
+                        // for certain once all are found.
+                        let found = find.search.beside(&pane.session.term, vi.place(&pane.session.term), vi.older());
+                        find.fresh = !(find.done && found.is_some());
+                        find.search.advance(std::time::Duration::from_millis(1));
+                    } else if find.fresh && find.search.total() > 0 {
                         // The newest match, as soon as there is one.
                         find.fresh = !find.search.older();
                         find.search.advance(std::time::Duration::from_millis(1));
@@ -4337,7 +4482,14 @@ impl Shell {
                         let line = s.round().max(1.0);
                         pane.instances.extend(link.spans.iter().map(|span| solid(cells(span, m.h - line - s.round(), line), self.theme.accent)));
                     }
-                    if let Ok(Some((col, row))) = pane.session.frame.cursor() {
+                    let vi_cell = pane.session.vi.as_ref().map(|vi| vi.cell(&pane.session.term));
+                    if let Some(Some((col, row))) = vi_cell {
+                        let c = self.theme.accent;
+                        let alpha = if id == focus && self.window_focused { 0.75 } else { 0.35 };
+                        let at = beacon_vt::Span { row, start: col, end: col };
+                        pane.instances.push(solid(cells(&at, 0.0, m.h), [c[0], c[1], c[2], alpha]));
+                    }
+                    if let Some((col, row)) = vi_cell.unwrap_or_else(|| pane.session.frame.cursor().ok().flatten()) {
                         if id == focus {
                             let (x, y) = (pad + col as f32 * m.w, pad + row as f32 * m.h);
                             self.ime_at = Some(ui::Rect { x: rect.x + x, y: rect.y + y, w: m.w, h: m.h });
@@ -4357,7 +4509,7 @@ impl Shell {
                             pane.cursor = CursorInputs { previous: pane.cursor.current, current: at, color: cursor_color, changed_at: time };
                             moved |= id == focus;
                         }
-                        blinking |= id == focus && pane.session.frame.cursor_look().is_ok_and(|(_, blinks)| blinks);
+                        blinking |= id == focus && vi_cell.is_none() && pane.session.frame.cursor_look().is_ok_and(|(_, blinks)| blinks);
                     }
                 }
                 // Scrollbar thumb, shown while there is scrollback to move through.
@@ -4400,6 +4552,9 @@ impl Shell {
         self.find_frame = Frame::default();
         if (!self.focus_mode || self.finding()) && let Some(tree) = self.find_tree() {
             self.find_frame = ui::render(&tree, window, self.pointer, &mut self.painter.glyphs, &mut self.overlay);
+        }
+        if let Some(tree) = self.vi_tree() {
+            ui::render(&tree, window, None, &mut self.painter.glyphs, &mut self.overlay);
         }
         if !self.focus_mode && let Some(tree) = self.link_tree() {
             ui::render(&tree, window, None, &mut self.painter.glyphs, &mut self.overlay);
@@ -4977,6 +5132,56 @@ mod tests {
         assert_eq!((shell.finding(), bar(&shell).as_deref()), (true, Some("abc")));
         shell.find_key(super::EditKey::Escape, false);
         assert_eq!(bar(&shell), None);
+    }
+
+    #[test]
+    fn the_vi_mode_moves_searches_and_copies_and_nothing_reaches_the_shell() {
+        use super::{EditKey, ViKey};
+        let config = crate::config::Config { shell: crate::testing::SHELL.into(), ..Default::default() };
+        let mut shell = super::Shell::new(&config, 1.0, std::sync::Arc::new(|| {}));
+        shell.new_tab(None);
+        // (Its shell's own output is not read here: nothing calls `pump`.)
+        let text: String = (0..200).map(|i| format!("{i} {}\r\n", if i % 50 == 20 { "error here" } else { "fine" })).collect();
+        shell.active_session().unwrap().term.write(text.as_bytes());
+        shell.toggle_vi();
+        assert!(shell.vi_active());
+        // Search towards older text, as typed; then again and back.
+        assert_eq!(shell.vi_key(ViKey::Char('?')), None);
+        assert!(shell.finding());
+        shell.text("error");
+        shell.find_key(EditKey::Enter, false);
+        assert!(!shell.finding() && shell.vi_active());
+        let row = |shell: &mut super::Shell| {
+            let s = shell.active_session().unwrap();
+            s.vi.as_ref().unwrap().place(&s.term).1
+        };
+        assert_eq!(row(&mut shell), 170);
+        shell.vi_key(ViKey::Char('n'));
+        assert_eq!(row(&mut shell), 120);
+        shell.vi_key(ViKey::Char('N'));
+        assert_eq!(row(&mut shell), 170);
+        // Words that are not there keep the bar, and Escape ends the search.
+        shell.vi_key(ViKey::Char('/'));
+        shell.text("nowhere");
+        shell.find_key(EditKey::Enter, false);
+        assert!(shell.finding());
+        shell.find_key(EditKey::Escape, false);
+        assert_eq!((shell.finding(), row(&mut shell)), (false, 170));
+        // Selected and copied, which ends the mode at the live screen.
+        for c in "ve".chars() {
+            shell.text(&c.to_string());
+        }
+        assert_eq!(shell.vi_key(ViKey::Char('y')).as_deref(), Some("error"));
+        assert!(!shell.vi_active() && shell.selection_text().is_none());
+        assert!(shell.active_session().unwrap().term.scrollbar().unwrap().at_bottom());
+        // A full-screen program ends it, and so does pasting.
+        shell.toggle_vi();
+        let s = shell.active_session().unwrap();
+        super::feed(&mut s.term, &mut s.vi, b"\x1b[?1049h");
+        assert!(!shell.vi_active());
+        shell.toggle_vi();
+        shell.paste("x");
+        assert!(!shell.vi_active());
     }
 
     #[test]

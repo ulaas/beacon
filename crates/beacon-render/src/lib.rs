@@ -121,6 +121,9 @@ pub struct Painter {
     pub focused: bool,
     /// The half of the blink a blinking cursor is in.
     pub cursor_on: bool,
+    /// Whether the program's cursor is drawn at all: not where another
+    /// one takes its place.
+    pub show_cursor: bool,
     /// The cursor's colour; the text colour when not set.
     pub cursor: Option<beacon_vt::Rgb>,
     /// How far text is kept from its background, see [`readable`]; 1 leaves
@@ -133,7 +136,7 @@ pub struct Painter {
 impl Painter {
     /// `selection` is the background of selected cells; set it from the theme.
     pub fn new(font_px: f32, fonts: Fonts) -> Self {
-        Painter { glyphs: Glyphs::new(font_px, fonts), selection: beacon_vt::Rgb { r: 0x2c, g: 0x44, b: 0x7a }, instances: Vec::new(), focused: true, cursor_on: true, cursor: None, min_contrast: 1.0, cells: Vec::new(), text: String::new() }
+        Painter { glyphs: Glyphs::new(font_px, fonts), selection: beacon_vt::Rgb { r: 0x2c, g: 0x44, b: 0x7a }, instances: Vec::new(), focused: true, cursor_on: true, show_cursor: true, cursor: None, min_contrast: 1.0, cells: Vec::new(), text: String::new() }
     }
 
     /// Change the terminal font's size in physical pixels, for zooming
@@ -249,7 +252,7 @@ impl Painter {
             }
         }
 
-        if let Some((cx, cy)) = frame.cursor()? {
+        if self.show_cursor && let Some((cx, cy)) = frame.cursor()? {
             let (shape, blinking) = frame.cursor_look()?;
             let shape = if self.focused { shape } else { beacon_vt::CursorShape::Hollow };
             let (x, y) = (origin[0] + cx as f32 * m.w, origin[1] + cy as f32 * m.h);

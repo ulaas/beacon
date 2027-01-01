@@ -25,6 +25,9 @@ Version 1.0.1, December 2026.
   a band of every hue, and closing it. A middle click closes a tab too.
 - On Windows a new shell starts with the environment variables as they
   are set now, not as they were when Beacon started.
+- A vi mode (Ctrl+Shift+Space): a cursor moved by keys through the screen
+  and its history, to select, search and copy. Output that comes meanwhile
+  does not move the text in view.
 - Scrollback search with a find bar that stays open, with its matches,
   while you type in the shell; and links opened with Ctrl+click (OSC 8
   links and plain web and mail addresses).
@@ -153,7 +156,7 @@ Version 1.0.1, December 2026.
 - Make a release and update to the next one on each system: the
   installers and the update in place have only run in CI and in tests.
 - Try by hand what has only been tested by code and still pictures:
-  session switching, the find bar, links, shader animation, loading a
+  session switching, the find bar, the vi mode, links, shader animation, loading a
   profile in a live window, shell integration with a real PowerShell
   profile, and with zsh and fish inside Beacon; going between prompts,
   and resizing a window whose shell marks them; the settings window,
@@ -170,8 +173,6 @@ gevrek's roadmap.
 - 1.1 to 1.3 (panes that know themselves, a richer status, `beacon ctl
   watch` and `focus`) are done: see Sessions, above. Left of them: the
   window itself shows nothing yet of progress and exit codes.
-- 2.4 A vi mode: a cursor moved by keys through the scrollback, to select,
-  search and copy.
 - 4.1 Sessions brought back after a restart of the computer: tabs, splits,
   directories and names, with new shells in them.
 - 4.2 Running shells kept through an update of Beacon.

@@ -21,7 +21,8 @@ builds, but has hardly been tried.
 - **Terminal.** Tabs and split panes, scrollback search, links opened with
   Ctrl+click, and going from one prompt to the next. Bash, zsh, fish,
   nushell, PowerShell and cmd tell Beacon where they are, so a new pane
-  opens in the directory of the one you are in.
+  opens in the directory of the one you are in. A vi mode
+  (Ctrl+Shift+Space) selects, searches and copies by keys.
 - **Sessions.** With "Keep shells running" on, a small daemon holds your
   shells when the window closes, and the next window brings them back.
   Sessions are named, listed, switched by key, and can start from a
