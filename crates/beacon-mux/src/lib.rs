@@ -8,6 +8,7 @@
 
 pub mod client;
 pub mod daemon;
+mod kept;
 pub mod protocol;
 #[cfg(unix)]
 mod unix;
@@ -35,4 +36,12 @@ pub fn older_daemons() -> Vec<String> {
 pub fn end_daemon(pipe: &str) -> std::io::Result<()> {
     os::end_daemon(pipe)
 }
+
+/// Forget the sessions that were written down in `dir` to come back
+/// (see [`daemon::serve`]). Says how many files of them there were.
+pub fn forget_kept(dir: &std::path::Path) -> usize {
+    let Ok(files) = std::fs::read_dir(dir) else { return 0 };
+    files.flatten().filter(|file| kept::is_file_of(&file.file_name().to_string_lossy()) && std::fs::remove_file(file.path()).is_ok()).count()
+}
+
 pub use protocol::{ATTACH_AUTO, ATTACH_NEW, PaneId, PaneInfo, SessionInfo, Shown};

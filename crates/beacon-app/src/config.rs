@@ -110,6 +110,9 @@ pub struct SessionConfig {
     /// The daemon's pipe, when not the user's default one.
     #[serde(skip)]
     pub pipe: Option<String>,
+    /// Where a daemon on a pipe of its own writes its sessions down.
+    #[serde(skip)]
+    pub kept: Option<PathBuf>,
     /// The session the window asks for, when the command line names one.
     #[serde(skip)]
     pub attach: Option<String>,

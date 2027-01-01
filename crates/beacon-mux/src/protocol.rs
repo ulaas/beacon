@@ -10,7 +10,7 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Bumped whenever the messages change incompatibly.
-pub const VERSION: u32 = 10;
+pub const VERSION: u32 = 11;
 
 /// Largest payload either side accepts, and so the largest either sends.
 pub const MAX_FRAME: usize = 64 << 20;
@@ -59,6 +59,9 @@ pub struct SessionInfo {
     pub screen: String,
     /// The processes of the windows showing it, by the system's numbers.
     pub pids: Vec<u32>,
+    /// How many shells it had before the daemon was started, which the
+    /// next window on it starts anew. They are not among its `panes`.
+    pub lost: u32,
 }
 
 /// A session and the processes of the windows that show it, as a
@@ -128,8 +131,10 @@ pub enum ServerMsg {
     /// `session` is the one the client was attached to, or empty.
     /// `pending_tabs` are the tabs moved to it while no window showed
     /// it, oldest first, each as [`ClientMsg::MoveTab`] gave it; they
-    /// are not in `layout`, and are given once.
-    Hello { version: u32, session: String, layout: Vec<u8>, pending_tabs: Vec<Vec<u8>>, panes: Vec<PaneInfo> },
+    /// are not in `layout`, and are given once. `lost` are the panes of
+    /// the session whose shells ended with an earlier daemon: the window
+    /// starts new ones in their places, and then says how all is arranged.
+    Hello { version: u32, session: String, layout: Vec<u8>, pending_tabs: Vec<Vec<u8>>, lost: Vec<PaneInfo>, panes: Vec<PaneInfo> },
     Spawned { req: u32, pane: PaneId },
     Error { req: u32, message: String },
     /// Terminal output that rebuilds the pane's state in a fresh terminal
@@ -232,7 +237,7 @@ impl<'a> Reader<'a> {
     fn sessions(&mut self) -> io::Result<Vec<SessionInfo>> {
         let mut sessions = Vec::new();
         while !self.0.is_empty() {
-            sessions.push(SessionInfo { name: self.string()?, panes: self.u32()?, windows: self.u32()?, status: Status::from_u8(self.take(1)?[0]), about: self.string()?, idle: self.u32()?, shells: self.strings()?, screen: self.string()?, pids: self.numbers()? });
+            sessions.push(SessionInfo { name: self.string()?, panes: self.u32()?, windows: self.u32()?, status: Status::from_u8(self.take(1)?[0]), about: self.string()?, idle: self.u32()?, shells: self.strings()?, screen: self.string()?, pids: self.numbers()?, lost: self.u32()? });
         }
         Ok(sessions)
     }
@@ -434,6 +439,7 @@ impl ServerMsg {
                     }
                     put_string(&mut p, &session.screen);
                     put_numbers(&mut p, &session.pids);
+                    p.extend(session.lost.to_le_bytes());
                 }
                 30
             }
@@ -469,7 +475,7 @@ impl ServerMsg {
                 put_string(&mut p, what);
                 34
             }
-            ServerMsg::Hello { version, session, layout, pending_tabs, panes } => {
+            ServerMsg::Hello { version, session, layout, pending_tabs, lost, panes } => {
                 p.extend(version.to_le_bytes());
                 put_string(&mut p, session);
                 put_bytes(&mut p, layout);
@@ -477,6 +483,9 @@ impl ServerMsg {
                 for tab in pending_tabs {
                     put_bytes(&mut p, tab);
                 }
+                let mut gone = Vec::new();
+                put_panes(&mut gone, lost);
+                put_bytes(&mut p, &gone);
                 put_panes(&mut p, panes);
                 10
             }
@@ -550,7 +559,7 @@ impl ServerMsg {
             10 => {
                 let (version, session, layout) = (r.u32()?, r.string()?, r.sized()?.to_vec());
                 let pending_tabs = (0..r.u32()?).map(|_| r.sized().map(<[u8]>::to_vec)).collect::<io::Result<_>>()?;
-                ServerMsg::Hello { version, session, layout, pending_tabs, panes: r.panes()? }
+                ServerMsg::Hello { version, session, layout, pending_tabs, lost: Reader(r.sized()?).panes()?, panes: r.panes()? }
             }
             30 => ServerMsg::Sessions { req: r.u32()?, sessions: r.sessions()? },
             31 => ServerMsg::Renamed { name: r.text()? },
@@ -640,9 +649,9 @@ mod tests {
             assert_eq!(ClientMsg::decode(ty, &p).unwrap(), m);
         }
         let server = [
-            ServerMsg::Hello { version: VERSION, session: "1".into(), layout: vec![1, 2, 3], pending_tabs: vec![vec![4, 5], vec![], vec![6]], panes: vec![PaneInfo { id: 1, cols: 80, rows: 24, title: "pwsh".into(), status: Status::Busy, label: "fix-login".into(), cwd: r"C:\work".into(), session: "1".into(), ..Default::default() }, PaneInfo { id: 9, cols: 200, rows: 60, title: String::new(), status: Status::Idle, label: String::new(), cwd: String::new(), session: "work".into(), ..Default::default() }] },
-            ServerMsg::Hello { version: VERSION, session: String::new(), layout: vec![], pending_tabs: vec![], panes: vec![] },
-            ServerMsg::Sessions { req: 11, sessions: vec![SessionInfo { name: "1".into(), panes: 3, windows: 1, status: Status::Waiting, about: "nvim in notes".into(), idle: 0, shells: vec!["nvim in notes".into(), "cmd.exe".into()], screen: "$ ls\na  b".into(), pids: vec![4120, 7] }, SessionInfo { name: "work".into(), panes: 0, windows: 0, status: Status::Idle, about: String::new(), idle: 4000, shells: Vec::new(), screen: String::new(), pids: Vec::new() }] },
+            ServerMsg::Hello { version: VERSION, session: "1".into(), layout: vec![1, 2, 3], pending_tabs: vec![vec![4, 5], vec![], vec![6]], lost: vec![PaneInfo { id: 3, label: "fix-login".into(), cwd: r"C:\work".into(), ..Default::default() }], panes: vec![PaneInfo { id: 1, cols: 80, rows: 24, title: "pwsh".into(), status: Status::Busy, label: "fix-login".into(), cwd: r"C:\work".into(), session: "1".into(), ..Default::default() }, PaneInfo { id: 9, cols: 200, rows: 60, title: String::new(), status: Status::Idle, label: String::new(), cwd: String::new(), session: "work".into(), ..Default::default() }] },
+            ServerMsg::Hello { version: VERSION, session: String::new(), layout: vec![], pending_tabs: vec![], lost: vec![], panes: vec![] },
+            ServerMsg::Sessions { req: 11, sessions: vec![SessionInfo { name: "1".into(), panes: 3, windows: 1, status: Status::Waiting, about: "nvim in notes".into(), idle: 0, shells: vec!["nvim in notes".into(), "cmd.exe".into()], screen: "$ ls\na  b".into(), pids: vec![4120, 7], lost: 2 }, SessionInfo { name: "work".into(), panes: 0, windows: 0, status: Status::Idle, about: String::new(), idle: 4000, shells: Vec::new(), screen: String::new(), pids: Vec::new(), lost: 0 }] },
             ServerMsg::Sessions { req: 12, sessions: vec![] },
             ServerMsg::Renamed { name: "work".into() },
             ServerMsg::Taken { session: "work".into() },

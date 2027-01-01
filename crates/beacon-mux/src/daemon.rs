@@ -2,16 +2,18 @@
 //! they keep running when no window is open, and any number of clients
 //! can look at and type into them.
 
-use crate::os::Listener;
+use crate::kept;
+use crate::os::{self, Listener};
 use crate::protocol::{ATTACH_AUTO, ATTACH_NEW, ClientMsg, MAX_FRAME, PaneId, PaneInfo, ServerMsg, SessionInfo, Shown, VERSION, read_frame, write_frame};
 use beacon_pty::{Pty, SpawnOptions};
 use beacon_vt::{Status, Terminal, status::{Activity, Tracker}};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{mpsc, oneshot};
 
 /// How long a daemon nobody has connected to waits before giving up.
@@ -41,6 +43,15 @@ const TAB_MAX: usize = 1 << 20;
 const PENDING_MAX: usize = 32;
 /// How soon after one another a client that watches is told of changes.
 const WATCH_EVERY: Duration = Duration::from_millis(250);
+/// How long what a client said before it went may take to be read.
+const LAST_WORDS: Duration = Duration::from_secs(5);
+/// How often what is to outlast the daemon is looked at, and written
+/// down where it changed.
+const KEEP_EVERY: Duration = Duration::from_secs(1);
+/// How long it is left as it was after a shell ended that nobody asked
+/// to end. When the computer goes down the shells may go before the
+/// daemon does, and then what is written has to be what there was.
+const KEEP_AFTER: Duration = Duration::from_secs(10);
 /// The longest name or directory a pane is started with.
 const WORDS_MAX: usize = 4096;
 /// Empties a terminal that has shown a pane before, scrollback too, so
@@ -61,7 +72,10 @@ struct Session {
     /// the session most recently left.
     left: u64,
     /// When the last window left it, or when it began.
-    since: std::time::Instant,
+    since: SystemTime,
+    /// The shells it had under an earlier daemon, until a window has
+    /// started new ones in their places.
+    lost: Vec<kept::Shell>,
     /// Tabs moved here while no window showed it, for the next that
     /// does: the panes of each, and the tab as its window described it.
     pending: Vec<(Vec<PaneId>, Vec<u8>)>,
@@ -131,7 +145,13 @@ struct Pane {
 impl Pane {
     /// What it runs and where, in a few words.
     fn running(&self) -> String {
-        running(&self.label, &self.term.title().unwrap_or_default(), &self.term.pwd().and_then(|pwd| beacon_vt::directory_of(&pwd)).unwrap_or_else(|| self.cwd.clone()))
+        running(&self.label, &self.term.title().unwrap_or_default(), &self.place())
+    }
+
+    /// The directory it is in, as far as its shell says, or else the one
+    /// it was started in.
+    fn place(&self) -> String {
+        self.term.pwd().and_then(|pwd| beacon_vt::directory_of(&pwd)).filter(|dir| !dir.is_empty()).unwrap_or_else(|| self.cwd.clone())
     }
 
     /// The messages that rebuild the pane in a client's terminal of the
@@ -266,7 +286,9 @@ struct Daemon {
     /// The clients that watch: when each was last told, and what.
     watching: HashMap<ClientId, Option<(Instant, Vec<u8>)>>,
     /// Whether a client other than those that watch has come and gone.
+    /// One that said nothing only looked whether a daemon is there.
     served: bool,
+    greeted: HashSet<ClientId>,
     /// Where clients find this daemon, for the shells to know.
     pipe: String,
     next_session: SessionId,
@@ -275,6 +297,11 @@ struct Daemon {
     /// Lines of history a pane keeps; the last window to say so decides.
     scrollback: usize,
     events: mpsc::Sender<Event>,
+    /// Where the sessions are written down, if they are to outlast it.
+    file: Option<kept::File>,
+    /// Panes that were asked to end, and when one last ended unasked.
+    asked: HashSet<PaneId>,
+    unasked: Option<Instant>,
 }
 
 impl Daemon {
@@ -298,7 +325,7 @@ impl Daemon {
         };
         let id = self.next_session;
         self.next_session += 1;
-        self.sessions.push(Session { id, name, layout: Vec::new(), left: 0, since: std::time::Instant::now(), pending: Vec::new() });
+        self.sessions.push(Session { id, name, layout: Vec::new(), left: 0, since: SystemTime::now(), pending: Vec::new(), lost: Vec::new() });
         id
     }
 
@@ -361,10 +388,64 @@ impl Daemon {
         }
     }
 
+    /// Begin with the sessions an earlier daemon had. Their shells keep
+    /// their numbers, by which their layouts call them.
+    fn bring_back(&mut self, sessions: Vec<kept::Session>) {
+        for s in sessions {
+            self.next_pane = s.shells.iter().map(|shell| shell.id.saturating_add(1)).max().unwrap_or(1).max(self.next_pane);
+            self.leaves = self.leaves.max(s.left);
+            let id = self.new_session(Some(&s.name));
+            if let Some(new) = self.sessions.iter_mut().find(|new| new.id == id) {
+                new.layout = s.layout.into_bytes();
+                new.left = s.left;
+                new.since = SystemTime::UNIX_EPOCH + Duration::from_secs(s.since.min(u32::MAX.into()));
+                new.pending = s.moved.into_iter().map(|tab| (Vec::new(), tab.into_bytes())).collect();
+                new.lost = s.shells;
+            }
+        }
+    }
+
+    /// The sessions as they are to be found after the daemon is gone.
+    fn kept(&self) -> kept::Kept {
+        let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap_or_default();
+        let sessions = self.sessions.iter().map(|s| {
+            let shown = self.windows.values().any(|w| *w == s.id);
+            let mut shells: Vec<kept::Shell> = self.panes.iter().filter(|(_, p)| p.session == s.id).map(|(id, p)| kept::Shell { id: *id, label: p.label.clone(), cwd: p.place() }).collect();
+            shells.extend(s.lost.iter().cloned());
+            shells.sort_by_key(|shell| shell.id);
+            kept::Session {
+                name: s.name.clone(),
+                layout: text(&s.layout),
+                moved: s.pending.iter().map(|(_, tab)| text(tab)).collect(),
+                // One on show is the first to come back.
+                left: if shown { self.leaves + 1 } else { s.left },
+                since: if shown { 0 } else { s.since.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs()) },
+                shells,
+            }
+        });
+        kept::Kept { sessions: sessions.filter(|s| !s.shells.is_empty()).collect() }
+    }
+
+    /// Write down what is to outlast the daemon. False when it is not
+    /// the time yet: shells have just ended that nobody asked to.
+    fn keep(&mut self) -> bool {
+        if self.file.is_none() {
+            return true;
+        }
+        if self.unasked.is_some_and(|at| at.elapsed() < KEEP_AFTER) {
+            return false;
+        }
+        let kept = self.kept();
+        if let Some(file) = &mut self.file {
+            file.write(&kept);
+        }
+        true
+    }
+
     /// Forget sessions with no panes that no window shows.
     fn prune(&mut self) {
         let (panes, windows) = (&self.panes, &self.windows);
-        self.sessions.retain(|s| panes.values().any(|p| p.session == s.id) || windows.values().any(|w| *w == s.id));
+        self.sessions.retain(|s| !s.lost.is_empty() || panes.values().any(|p| p.session == s.id) || windows.values().any(|w| *w == s.id));
     }
 
     fn session_list(&self) -> Vec<SessionInfo> {
@@ -374,7 +455,7 @@ impl Daemon {
                 let panes = self.panes.values().filter(|p| p.session == s.id);
                 let mut oldest: Vec<(&PaneId, &Pane)> = self.panes.iter().filter(|(_, p)| p.session == s.id).collect();
                 oldest.sort_by_key(|(id, _)| **id);
-                let shells: Vec<String> = oldest.iter().map(|(_, p)| p.running()).collect();
+                let shells: Vec<String> = oldest.iter().map(|(_, p)| p.running()).chain(s.lost.iter().map(|gone| running(&gone.label, "", &gone.cwd))).collect();
                 let screen = oldest.iter().max_by_key(|(_, p)| p.wrote).map(|(_, p)| last_lines(&p.term.plain_text().unwrap_or_default(), 8)).unwrap_or_default();
                 SessionInfo {
                     name: s.name.clone(),
@@ -382,10 +463,11 @@ impl Daemon {
                     windows: self.windows.values().filter(|w| **w == s.id).count() as u32,
                     status: panes.map(|p| p.status).max_by_key(|status| *status as u8).unwrap_or(Status::Idle),
                     about: about(shells.iter().cloned()),
-                    idle: s.since.elapsed().as_secs().min(u32::MAX as u64) as u32,
+                    idle: s.since.elapsed().unwrap_or_default().as_secs().min(u32::MAX as u64) as u32,
                     shells: shells.into_iter().filter(|s| !s.is_empty()).take(12).collect(),
                     screen,
                     pids: self.pids_on(s.id),
+                    lost: s.lost.len() as u32,
                 }
             })
             .collect()
@@ -490,7 +572,8 @@ impl Daemon {
     fn handle(&mut self, client: ClientId, msg: ClientMsg) {
         match msg {
             ClientMsg::Hello { attach, .. } => {
-                let (mut name, mut layout, mut pending_tabs) = (String::new(), Vec::new(), Vec::new());
+                self.greeted.insert(client);
+                let (mut name, mut layout, mut pending_tabs, mut lost) = (String::new(), Vec::new(), Vec::new(), Vec::new());
                 if !attach.is_empty() {
                     // A session is shown by one window: asking for one
                     // that is on show brings its window forward instead.
@@ -505,11 +588,14 @@ impl Daemon {
                     let panes = &self.panes;
                     if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
                         (name, layout) = (s.name.clone(), s.layout.clone());
+                        lost = s.lost.iter().map(|gone| PaneInfo { id: gone.id, label: gone.label.clone(), cwd: gone.cwd.clone(), session: s.name.clone(), about: running(&gone.label, "", &gone.cwd), ..Default::default() }).collect();
+                        // (A tab moved before the daemon was started names shells that are lost, if any.)
+                        let gone = !s.lost.is_empty();
                         // The tabs moved here with nobody looking, given once: those with a shell still here.
-                        pending_tabs = std::mem::take(&mut s.pending).into_iter().filter(|(of, _)| of.iter().any(|pane| panes.get(pane).is_some_and(|p| p.session == id))).map(|(_, tab)| tab).collect();
+                        pending_tabs = std::mem::take(&mut s.pending).into_iter().filter(|(of, _)| (gone && of.is_empty()) || of.iter().any(|pane| panes.get(pane).is_some_and(|p| p.session == id))).map(|(_, tab)| tab).collect();
                     }
                 }
-                self.send(client, ServerMsg::Hello { version: VERSION, session: name, layout, pending_tabs, panes: self.list(client) });
+                self.send(client, ServerMsg::Hello { version: VERSION, session: name, layout, pending_tabs, lost, panes: self.list(client) });
             }
             ClientMsg::List { req } => self.send(client, ServerMsg::Panes { req, panes: self.list(client) }),
             ClientMsg::Sessions { req } => self.send(client, ServerMsg::Sessions { req, sessions: self.session_list() }),
@@ -533,9 +619,14 @@ impl Daemon {
             }
             ClientMsg::EndSession { name } => {
                 if let Some(id) = self.session_id(&name) {
-                    for p in self.panes.values().filter(|p| p.session == id) {
+                    for (pane, p) in self.panes.iter().filter(|(_, p)| p.session == id) {
+                        self.asked.insert(*pane);
                         let _ = p.pty.kill();
                     }
+                    if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
+                        s.lost.clear();
+                    }
+                    self.prune();
                 }
             }
             ClientMsg::Window { pid } => {
@@ -630,6 +721,7 @@ impl Daemon {
             }
             ClientMsg::Kill { pane } => {
                 if let Some(p) = self.panes.get(&pane) {
+                    self.asked.insert(pane);
                     let _ = p.pty.kill();
                 }
             }
@@ -689,6 +781,8 @@ impl Daemon {
                 let own = self.windows.get(&client).copied();
                 if let Some(s) = self.sessions.iter_mut().find(|s| Some(s.id) == own).filter(|_| bytes.len() <= LAYOUT_MAX) {
                     s.layout = bytes;
+                    // The window has put new shells where they were.
+                    s.lost.clear();
                 }
             }
         }
@@ -713,6 +807,9 @@ impl Daemon {
             }
             Event::Closed(id) => {
                 if self.panes.remove(&id).is_some() {
+                    if !self.asked.remove(&id) {
+                        self.unasked = Some(Instant::now());
+                    }
                     // Everyone hears about it, so no client keeps a dead pane in its layout.
                     self.clients.everyone(&ServerMsg::Exited { pane: id });
                 }
@@ -722,7 +819,8 @@ impl Daemon {
             Event::Client(id, None) => {
                 self.clients.all.remove(&id);
                 self.pids.remove(&id);
-                self.served |= self.watching.remove(&id).is_none();
+                let greeted = self.greeted.remove(&id);
+                self.served |= self.watching.remove(&id).is_none() && greeted;
                 for p in self.panes.values_mut() {
                     p.watchers.retain(|c| *c != id);
                     p.lagging.retain(|c| *c != id);
@@ -732,7 +830,7 @@ impl Daemon {
                     self.leaves += 1;
                     if let Some(s) = self.sessions.iter_mut().find(|s| s.id == session) {
                         s.left = self.leaves;
-                        s.since = std::time::Instant::now();
+                        s.since = SystemTime::now();
                     }
                 }
                 self.prune();
@@ -784,11 +882,19 @@ fn about(shells: impl Iterator<Item = String>) -> String {
 
 /// Serve clients on the pipe `pipe` until there is nothing left to
 /// serve: no shells, and no clients but those that only watch. Fails at once if another daemon
-/// already owns the pipe.
-pub async fn serve(pipe: &str) -> io::Result<()> {
+/// already owns the pipe. With `keep`, a directory, the sessions are
+/// written down there, and those an earlier daemon wrote come back.
+pub async fn serve(pipe: &str, keep: Option<&Path>) -> io::Result<()> {
     let mut server = Listener::bind(pipe)?;
     let (events, mut inbox) = mpsc::channel(EVENTS_MAX);
-    let mut d = Daemon { panes: HashMap::new(), clients: Clients::default(), sessions: Vec::new(), windows: HashMap::new(), pids: HashMap::new(), watching: HashMap::new(), served: false, pipe: pipe.to_string(), next_session: 1, leaves: 0, next_pane: 1, scrollback: 10_000, events: events.clone() };
+    let mut d = Daemon { panes: HashMap::new(), clients: Clients::default(), sessions: Vec::new(), windows: HashMap::new(), pids: HashMap::new(), watching: HashMap::new(), served: false, greeted: HashSet::new(), pipe: pipe.to_string(), next_session: 1, leaves: 0, next_pane: 1, scrollback: 10_000, events: events.clone(), file: None, asked: HashSet::new(), unasked: None };
+    // (Only once the pipe is this daemon's: another's file is not to be read.)
+    if let Some(dir) = keep {
+        let (file, sessions) = kept::File::open(dir, VERSION, |version| os::listening(&os::pipe_of(version)));
+        d.file = Some(file);
+        d.bring_back(sessions);
+    }
+    let mut kept_at = Instant::now();
     let mut next_client = 1u64;
     let (started, mut accept_from) = (Instant::now(), Instant::now());
     // A pseudo-terminal does not always close its output when the shell
@@ -807,6 +913,10 @@ pub async fn serve(pipe: &str) -> io::Result<()> {
                 d.sync_status(); // busy panes go idle as time passes
                 d.catch_up();
                 d.tell_watching();
+                if kept_at.elapsed() >= KEEP_EVERY {
+                    kept_at = Instant::now();
+                    d.keep();
+                }
             }
             // After a connection that failed, the next is taken a moment later.
             connected = server.accept(), if Instant::now() >= accept_from => {
@@ -849,11 +959,18 @@ pub async fn serve(pipe: &str) -> io::Result<()> {
                             }
                         }
                     };
-                    // The client going, in either direction, or being let
-                    // go of ends the connection.
+                    // The client going or being let go of ends the
+                    // connection. One that takes nothing more has gone, but
+                    // may have said something first, which is still read.
+                    let mut reader = std::pin::pin!(reader);
+                    let both = async {
+                        tokio::select! {
+                            _ = writer => { let _ = tokio::time::timeout(LAST_WORDS, reader).await; }
+                            _ = &mut reader => {}
+                        }
+                    };
                     tokio::select! {
-                        _ = writer => {}
-                        _ = reader => {}
+                        _ = both => {}
                         _ = let_go => {}
                     }
                     let _ = events.send(Event::Client(id, None)).await;
@@ -865,7 +982,7 @@ pub async fn serve(pipe: &str) -> io::Result<()> {
             }
         }
         d.clients.drop_stalled();
-        if d.panes.is_empty() && d.clients.all.keys().all(|c| d.watching.contains_key(c)) && (d.served || started.elapsed() > IDLE_START) {
+        if d.panes.is_empty() && d.clients.all.keys().all(|c| d.watching.contains_key(c)) && (d.served || started.elapsed() > IDLE_START) && d.keep() {
             return Ok(());
         }
     }
@@ -873,7 +990,13 @@ pub async fn serve(pipe: &str) -> io::Result<()> {
 
 /// Run the daemon on this thread until it has nothing left to serve.
 pub fn run(pipe: &str) -> io::Result<()> {
-    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(serve(pipe))
+    run_keeping(pipe, None)
+}
+
+/// As [`run`], with the sessions written down in the directory `keep`
+/// for the daemon that comes after this one: see [`serve`].
+pub fn run_keeping(pipe: &str, keep: Option<&Path>) -> io::Result<()> {
+    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(serve(pipe, keep))
 }
 
 #[cfg(test)]

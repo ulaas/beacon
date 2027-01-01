@@ -507,3 +507,73 @@ fn a_window_that_falls_behind_is_caught_up() {
     drop(watcher);
     daemon.join().unwrap().unwrap();
 }
+
+/// When the computer goes down, the shells may end before the daemon
+/// does: what it had then is what comes back.
+#[test]
+fn shells_that_end_unasked_are_kept_for_a_while() {
+    let pipe = os::pipe("unasked");
+    let dir = std::env::temp_dir().join(format!("beacon-unasked-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = {
+        let (pipe, dir) = (pipe.clone(), dir.clone());
+        std::thread::spawn(move || beacon_mux::daemon::run_keeping(&pipe, Some(&dir)))
+    };
+    let kept = || std::fs::read_dir(&dir).ok().and_then(|mut all| all.next()).and_then(|file| std::fs::read_to_string(file.unwrap().path()).ok()).unwrap_or_default();
+    let mut first = window(&pipe, "work");
+    let req = first.spawn(os::SHELL, 80, 24);
+    let pane = loop {
+        match first.wait(Duration::from_secs(10)).expect("an answer to spawn") {
+            Event::Spawned { req: r, pane } if r == req => break pane,
+            _ => {}
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !kept().contains("work") {
+        assert!(Instant::now() < deadline, "the session was not written down");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    first.input(pane, b"exit\r");
+    while !matches!(first.wait(Duration::from_secs(10)).expect("the shell ends"), Event::Exited { .. }) {}
+    let ended = Instant::now();
+    drop(first);
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(kept().contains("work"), "still there");
+    // Meanwhile the daemon serves as ever.
+    assert!(connect(&pipe).sessions().unwrap().is_empty());
+    daemon.join().unwrap().unwrap();
+    assert!(ended.elapsed() >= Duration::from_secs(9));
+    assert!(!kept().contains("work"), "it was the user who ended it after all");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A client that says something and goes is heard, also while the daemon
+/// has much to tell it.
+#[test]
+fn the_last_words_of_a_client_are_heard() {
+    let pipe = os::pipe("last-words");
+    let daemon = {
+        let pipe = pipe.clone();
+        std::thread::spawn(move || beacon_mux::daemon::run(&pipe))
+    };
+    let mut first = window(&pipe, "stays");
+    first.spawn(os::SHELL, 80, 24);
+    for n in 0..30 {
+        let name = format!("s{n}");
+        let mut other = window(&pipe, &name);
+        other.spawn(os::SHELL, 80, 24);
+        while !matches!(other.wait(Duration::from_secs(10)).expect("an answer"), Event::Spawned { .. }) {}
+        drop(other);
+        let script = connect(&pipe);
+        script.end_session(&name);
+        drop(script);
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while first.sessions().unwrap().len() > 1 {
+        assert!(Instant::now() < deadline, "left over: {:?}", first.sessions().unwrap().iter().map(|s| s.name.clone()).collect::<Vec<_>>());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    first.end_session("stays");
+    drop(first);
+    daemon.join().unwrap().unwrap();
+}

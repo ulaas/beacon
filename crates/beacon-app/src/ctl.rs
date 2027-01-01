@@ -260,7 +260,7 @@ pub fn run(args: &[String], shell: &str) -> i32 {
             ("sessions", _) => {
                 let sessions = client.sessions()?;
                 if has("--json") {
-                    let items: Vec<serde_json::Value> = sessions.iter().map(|s| serde_json::json!({ "name": s.name, "panes": s.panes, "windows": s.windows, "status": s.status.name(), "about": s.about, "idle": s.idle, "pids": s.pids })).collect();
+                    let items: Vec<serde_json::Value> = sessions.iter().map(|s| serde_json::json!({ "name": s.name, "panes": s.panes, "windows": s.windows, "status": s.status.name(), "about": s.about, "idle": s.idle, "pids": s.pids, "lost": s.lost })).collect();
                     println!("{}", serde_json::Value::Array(items));
                 } else {
                     for s in sessions {
@@ -276,7 +276,7 @@ pub fn run(args: &[String], shell: &str) -> i32 {
                     return Err(std::io::Error::other(format!("there is no session {}", words[1])));
                 };
                 let stdin = std::io::stdin();
-                if !has("--yes") && !agreed(&ending(&session.name, session.panes as usize, session.windows as usize), stdin.is_terminal(), &mut stdin.lock())? {
+                if !has("--yes") && !agreed(&ending(&session.name, (session.panes + session.lost) as usize, session.windows as usize), stdin.is_terminal(), &mut stdin.lock())? {
                     return Err(std::io::Error::other(format!("session {} was kept", session.name)));
                 }
                 client.end_session(&words[1]);

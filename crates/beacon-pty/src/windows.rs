@@ -14,6 +14,7 @@ use std::{
     },
     ptr,
     sync::OnceLock,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT},
@@ -61,7 +62,11 @@ pub struct Pty {
     process: Handle,
     reader: Option<File>,
     writer: Option<File>,
+    born: Instant,
 }
+
+/// How long a program may take to attach to its console.
+const ATTACHING: Duration = Duration::from_secs(3);
 
 fn pipe() -> io::Result<(Handle, Handle)> {
     let (mut r, mut w): (HANDLE, HANDLE) = (ptr::null_mut(), ptr::null_mut());
@@ -242,7 +247,7 @@ impl Pty {
         mem::forget(out_read);
         mem::forget(in_write);
 
-        Ok(Pty { hpc: Some(hpc), process: Handle(pi.hProcess), reader: Some(reader), writer: Some(writer) })
+        Ok(Pty { hpc: Some(hpc), process: Handle(pi.hProcess), reader: Some(reader), writer: Some(writer), born: Instant::now() })
     }
 
     pub fn take_reader(&mut self) -> Option<Box<dyn io::Read + Send>> {
@@ -316,6 +321,12 @@ impl Pty {
 impl Drop for Pty {
     fn drop(&mut self) {
         self.close();
+        // A program is told when its console goes, and ends; but not one
+        // that has only just been started and has yet to attach to it.
+        // That one would run on with nobody to see it.
+        if self.born.elapsed() < ATTACHING && matches!(self.try_wait(), Ok(None)) {
+            let _ = self.kill();
+        }
     }
 }
 
@@ -343,6 +354,22 @@ mod tests {
         let mut got = merge_env(own, None, &began, &extra);
         got.sort();
         assert_eq!(got, vars(&[("BY_HAND", "kept"), ("GONE", "1"), ("Path", "C:\\old"), ("TERM", "xterm-256color")]));
+    }
+
+    #[test]
+    fn a_shell_closed_as_soon_as_it_is_started_does_not_run_on() {
+        for pause in [0, 5, 20, 60] {
+            let pty = Pty::spawn(&SpawnOptions { command_line: "cmd.exe /d /q /k prompt $G".into(), cols: 80, rows: 24, ..Default::default() }).unwrap();
+            let ended = pty.exit_watch().unwrap();
+            std::thread::sleep(Duration::from_millis(pause));
+            drop(pty);
+            let (tell, told) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                ended();
+                let _ = tell.send(());
+            });
+            assert!(told.recv_timeout(Duration::from_secs(5)).is_ok(), "still there when closed after {pause} ms");
+        }
     }
 
     #[test]

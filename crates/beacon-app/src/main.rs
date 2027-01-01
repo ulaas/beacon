@@ -10,7 +10,7 @@
 //!   beacon --profile <name>        a window with the settings of that profile (see profiles.rs)
 //!   beacon -e <program> [args]     a window that runs that program and closes when it ends
 //!     [--app-id <id>] [--title <title>] [--working-directory <dir>]   for launchers; also without -e
-//!   beacon --daemon [--pipe name]  the session daemon (normally started by a window)
+//!   beacon --daemon [--pipe name] [--sessions dir]  the session daemon (normally started by a window)
 //!   beacon --end-sessions          end every shell the session daemon holds
 //!   beacon ctl <command>           script the session daemon (see ctl.rs)
 //!   beacon mcp                     serve the panes to agents as MCP tools (see mcp.rs)
@@ -159,13 +159,32 @@ fn load_shader(config: &Config, device: &wgpu::Device, renderer: &mut Renderer) 
     None
 }
 
+/// Where the session daemon writes down its sessions, for them to come
+/// back after a restart of the computer.
+fn kept_dir() -> Option<std::path::PathBuf> {
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    if cfg!(windows) {
+        return Some(var("LOCALAPPDATA")?.join("Beacon"));
+    }
+    Some(var("XDG_STATE_HOME").or_else(|| Some(var("HOME")?.join(".local/state")))?.join("beacon"))
+}
+
 /// Connect the shell to the session daemon if the settings ask for it,
 /// and open what it has: the previous window's tabs, or one new tab.
 /// The session daemon's pipe, and how to start the daemon on it.
 fn daemon(config: &Config) -> Option<(String, beacon_mux::Launch)> {
     let pipe = config.session.pipe.clone().unwrap_or_else(beacon_mux::default_pipe);
     match std::env::current_exe() {
-        Ok(program) => Some((pipe.clone(), beacon_mux::Launch { program, args: vec!["--daemon".into(), "--pipe".into(), pipe] })),
+        Ok(program) => {
+            let mut args = vec!["--daemon".into(), "--pipe".into(), pipe.clone()];
+            // The user's own daemon writes its sessions down; one on a
+            // pipe of its own does where it is told to (`--sessions`).
+            let kept = if pipe == beacon_mux::default_pipe() { kept_dir() } else { config.session.kept.clone() };
+            if let Some(dir) = kept {
+                args.extend(["--sessions".into(), dir.to_string_lossy().into_owned()]);
+            }
+            Some((pipe, beacon_mux::Launch { program, args }))
+        }
         Err(e) => {
             eprintln!("beacon: cannot find this program to start the session daemon: {e}");
             None
@@ -1867,6 +1886,7 @@ fn apply_flags(config: &mut Config, args: &[String]) {
         config.session.persist = s == "on";
     }
     config.session.pipe = get("--pipe");
+    config.session.kept = get("--sessions").map(PathBuf::from);
     // Asking for a session by name asks for sessions.
     if let Some(name) = get("--session") {
         over("session.persist", "--session");
@@ -1987,9 +2007,9 @@ fn main() {
             Err(e) => eprintln!("beacon: the session daemon of {which} version: {e}"),
         };
         match beacon_mux::Client::connect(&pipe, None, Arc::new(|| {})) {
-            Ok(client) => {
-                for pane in &client.panes {
-                    client.kill(pane.id);
+            Ok(mut client) => {
+                for session in client.sessions().unwrap_or_default() {
+                    client.end_session(&session.name);
                 }
                 // Other news comes in between the shells ending.
                 let (mut left, deadline) = (client.panes.len(), Instant::now() + Duration::from_secs(5));
@@ -2007,6 +2027,13 @@ fn main() {
             Err(e) if e.kind() == std::io::ErrorKind::Unsupported => other(&pipe, "another"),
             Err(e) => eprintln!("beacon: session daemon: {e}"),
         }
+        // Nor do sessions come back that no daemon has taken up yet.
+        if named.is_none()
+            && !beacon_mux::listening(&pipe)
+            && let Some(dir) = kept_dir()
+        {
+            beacon_mux::forget_kept(&dir);
+        }
         if named.is_none() {
             for pipe in beacon_mux::older_daemons() {
                 other(&pipe, "an earlier");
@@ -2016,7 +2043,7 @@ fn main() {
     }
     if args.iter().any(|a| a == "--daemon") {
         let pipe = flag(&args, "--pipe").unwrap_or_else(beacon_mux::default_pipe);
-        if let Err(e) = beacon_mux::daemon::run(&pipe) {
+        if let Err(e) = beacon_mux::daemon::run_keeping(&pipe, flag(&args, "--sessions").map(std::path::PathBuf::from).as_deref()) {
             eprintln!("beacon: session daemon: {e}");
             std::process::exit(1);
         }

@@ -110,6 +110,11 @@ bell = "flash"
 # Closing a tab or pane still ends its shell. `beacon --end-sessions` ends
 # them all, and any that an earlier version of Beacon left running.
 #
+# Sessions outlast a restart of the computer as well: each comes back with
+# its name, tabs, splits and directories, and new shells in them. For that
+# Beacon writes down where each shell is and what it was called, never what
+# it showed or ran.
+#
 # Each window then shows a session: a named set of tabs. A window opened
 # while others are open gets a new session; one opened when none is comes
 # back to the session left last. The button with the session's name in the

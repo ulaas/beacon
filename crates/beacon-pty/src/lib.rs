@@ -17,7 +17,7 @@ mod unix;
 use unix as imp;
 
 /// What to run and how big the terminal is.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SpawnOptions {
     /// Full command line, e.g. `pwsh.exe -NoLogo` or `bash -l`.
     pub command_line: String,

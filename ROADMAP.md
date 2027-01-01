@@ -173,8 +173,10 @@ gevrek's roadmap.
 - 1.1 to 1.3 (panes that know themselves, a richer status, `beacon ctl
   watch` and `focus`) are done: see Sessions, above. Left of them: the
   window itself shows nothing yet of progress and exit codes.
-- 4.1 Sessions brought back after a restart of the computer: tabs, splits,
-  directories and names, with new shells in them.
+- 4.1 (sessions brought back after a restart of the computer) is done: the
+  daemon writes down the names, tabs, splits and directories of its
+  sessions, and the next window on one starts new shells in them. Not yet
+  seen over a real restart, only with the daemon ended at once.
 - 4.2 Running shells kept through an update of Beacon.
 - 4.3 The session daemon on by default, once 4.1 and 4.2 hold.
 - 5.3 Sessions of another machine, over SSH.

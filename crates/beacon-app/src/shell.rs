@@ -1283,24 +1283,42 @@ impl Shell {
             return;
         }
         self.connect_sessions(pipe, launch);
-        // Shells an earlier window left in the daemon get a tab each.
-        let Some(mux) = &self.mux else { return };
-        for info in mux.panes.clone() {
-            if let Ok(mut session) = Session::remote(mux.handle(info.id), (info.cols, info.rows), &self.theme, &self.config.terminal) {
-                mux.attach(info.id);
-                session.label = info.label.clone();
-                session.cwd = info.cwd.clone();
-                self.tabs.push(Tab::new(Tree::new(self.next_pane, PaneState::new(session)), self.next_pane, self.next_number));
-                self.next_pane += 1;
-                self.next_number += 1;
+        // The tabs an earlier window left in the daemon come after this
+        // window's own, which keeps the one it shows.
+        let active = self.active;
+        self.restore_sessions();
+        self.active = active.min(self.tabs.len().saturating_sub(1));
+    }
+
+    /// Start new shells for the panes the session had when the daemon
+    /// before this one went, with the computer for one: each where the old
+    /// one was, under its name. Returns them by the numbers the old had.
+    fn start_lost(&mut self) -> std::collections::HashMap<u64, (PaneId, PaneState)> {
+        let lost = self.mux.as_mut().map(|mux| std::mem::take(&mut mux.lost)).unwrap_or_default();
+        let mut made = std::collections::HashMap::new();
+        let mut missing: Vec<String> = Vec::new();
+        for gone in &lost {
+            let dir = Some(std::path::Path::new(&gone.cwd)).filter(|dir| !dir.as_os_str().is_empty());
+            let there = dir.filter(|dir| dir.is_dir());
+            if dir.is_some() && there.is_none() && !missing.contains(&gone.cwd) {
+                missing.push(gone.cwd.clone());
+            }
+            if let Some(pane) = self.spawn_pane_in(None, there, &gone.label) {
+                made.insert(gone.id, pane);
             }
         }
+        if !lost.is_empty() {
+            let gone = if missing.is_empty() { String::new() } else { format!("\nNo longer there, so begun elsewhere: {}", missing.join(", ")) };
+            self.notify(&format!("Session {} is back as it was, with new shells in it.{gone}", self.session_name), false);
+        }
+        made
     }
 
     /// Bring back the tabs and panes the daemon still has. Panes are
     /// arranged as the last window left them; any the saved layout does
     /// not mention get a tab each. Returns whether there was anything.
     pub fn restore_sessions(&mut self) -> bool {
+        let started = self.start_lost();
         let Some(mux) = self.mux.take() else { return false };
         let saved: Option<SavedLayout> = serde_json::from_slice(&mux.layout).ok();
         let active = saved.as_ref().map_or(0, |saved| saved.active);
@@ -1308,7 +1326,7 @@ impl Shell {
         // those the last window left.
         let moved = mux.pending_tabs.iter().filter_map(|tab| serde_json::from_slice(tab).ok());
         let tabs = saved.map(|saved| saved.tabs).unwrap_or_default().into_iter().chain(moved).collect();
-        self.adopt_tabs(&mux, mux.panes.clone(), tabs);
+        self.adopt_tabs(&mux, mux.panes.clone(), started, tabs);
         self.active = active.min(self.tabs.len().saturating_sub(1));
         self.mux = Some(mux);
         !self.tabs.is_empty()
@@ -1316,7 +1334,9 @@ impl Shell {
 
     /// Give the daemon's panes `alive` tabs in this window: arranged as
     /// `tabs` say, for those they mention, and a tab each for the rest.
-    fn adopt_tabs(&mut self, mux: &beacon_mux::Client, mut alive: Vec<beacon_mux::PaneInfo>, tabs: Vec<SavedTab>) {
+    /// `started` are panes this window has already, by the numbers the
+    /// daemon's had that they take the places of.
+    fn adopt_tabs(&mut self, mux: &beacon_mux::Client, mut alive: Vec<beacon_mux::PaneInfo>, mut started: std::collections::HashMap<u64, (PaneId, PaneState)>, tabs: Vec<SavedTab>) {
         let (theme, opts, mut next_pane) = (self.theme.clone(), self.config.terminal.clone(), self.next_pane);
         let mut adopt = |remote: u64, alive: &mut Vec<beacon_mux::PaneInfo>| {
             let info = alive.remove(alive.iter().position(|p| p.id == remote)?);
@@ -1330,7 +1350,7 @@ impl Shell {
         for tab in tabs {
             let mut focus = None;
             let tree = Tree::from_shape(&tab.shape, |remote| {
-                let made = adopt(remote, &mut alive)?;
+                let made = started.remove(&remote).or_else(|| adopt(remote, &mut alive))?;
                 if remote == tab.focus {
                     focus = Some(made.0);
                 }
@@ -1347,6 +1367,11 @@ impl Shell {
             if let Some((id, pane)) = adopt(info.id, &mut alive) {
                 self.push_tab(id, pane);
             }
+        }
+        let mut started: Vec<_> = started.into_iter().collect();
+        started.sort_by_key(|(was, _)| *was);
+        for (_, (id, pane)) in started {
+            self.push_tab(id, pane);
         }
         self.next_pane = next_pane;
         self.unique_numbers();
@@ -1731,7 +1756,7 @@ impl Shell {
     /// The two answers to whether session `index` should end; keeping it comes first.
     fn end_entries(&self, index: usize) -> Vec<Entry> {
         let Some(session) = self.sessions.get(index) else { return Vec::new() };
-        let shells = if session.panes == 1 { "its shell".to_string() } else { format!("its {} shells", session.panes) };
+        let shells = if session.panes + session.lost == 1 { "its shell".to_string() } else { format!("its {} shells", session.panes + session.lost) };
         let closes = if session.name == self.session_name { ", and close this window" } else { "" };
         vec![
             Entry::new(format!("Keep session {} running", session.name), Action::TogglePalette),
@@ -1759,7 +1784,8 @@ impl Shell {
             } else {
                 left_ago(s.idle)
             };
-            let detail = if s.about.is_empty() { shells(s.panes) } else { format!("{}  \u{b7}  {}", shells(s.panes), s.about) };
+            let count = if s.lost == 0 { shells(s.panes) } else { format!("{} to start again", shells(s.panes + s.lost)) };
+            let detail = if s.about.is_empty() { count } else { format!("{count}  \u{b7}  {}", s.about) };
             all.push(Entry { dot: Some(s.status), label: s.name.clone(), hint, action: Action::AttachSession(i), detail, session: Some(i) });
         }
         all.push(Entry::new("New session", Action::NewSession));
@@ -1835,7 +1861,7 @@ impl Shell {
             if let Event::AddedTab { panes, tab } = &event {
                 if let Some(mux) = self.mux.take() {
                     self.sidebar |= panes.iter().any(|pane| !pane.label.is_empty());
-                    self.adopt_tabs(&mux, panes.clone(), serde_json::from_slice(tab).ok().into_iter().collect());
+                    self.adopt_tabs(&mux, panes.clone(), Default::default(), serde_json::from_slice(tab).ok().into_iter().collect());
                     self.mux = Some(mux);
                 }
                 continue;
@@ -5337,6 +5363,91 @@ mod tests {
         script.end_session("work");
         drop(script);
         daemon.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_session_comes_back_with_new_shells_after_the_daemon_was_gone() {
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!("beacon-back-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let start = |name: &str| {
+            let (pipe, keep) = (crate::testing::pipe(&format!("back-{name}")), dir.join(name));
+            let daemon = {
+                let pipe = pipe.clone();
+                std::thread::spawn(move || beacon_mux::daemon::run_keeping(&pipe, Some(&keep)))
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !beacon_mux::listening(&pipe) {
+                assert!(Instant::now() < deadline, "no daemon");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            (pipe, daemon)
+        };
+        let end = |pipe: &str, daemon: std::thread::JoinHandle<std::io::Result<()>>| {
+            let mut script = beacon_mux::Client::connect(pipe, None, std::sync::Arc::new(|| {})).unwrap();
+            for session in script.sessions().unwrap() {
+                script.end_session(&session.name);
+            }
+            drop(script);
+            daemon.join().unwrap().unwrap();
+        };
+        let (there, gone) = (std::env::temp_dir().canonicalize().unwrap(), dir.join("gone"));
+        std::fs::create_dir_all(&gone).unwrap();
+
+        // Two tabs, the first split, with a name on it and one on a shell.
+        let (pipe, daemon) = start("one");
+        let mut shell = window(&pipe, "work");
+        shell.tabs[0].name = "api".into();
+        shell.split(crate::panes::Dir::Down);
+        let (id, pane) = shell.spawn_pane_in(None, Some(&there), "fix-login").unwrap();
+        shell.push_tab(id, pane);
+        let (id, pane) = shell.spawn_pane_in(None, Some(&gone), "").unwrap();
+        shell.push_tab(id, pane);
+        shell.active = 1;
+        shell.save_layout();
+        // The computer goes down: what is left is what was written by then.
+        let file = |name: &str| std::fs::read_dir(dir.join(name)).ok().and_then(|mut all| all.next()).map(|file| file.unwrap().path());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !file("one").and_then(|path| std::fs::read_to_string(path).ok()).is_some_and(|text| text.contains("fix-login") && text.contains("gone") && text.contains("api")) {
+            assert!(Instant::now() < deadline, "the session was not written down");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let path = file("one").unwrap();
+        std::fs::create_dir_all(dir.join("two")).unwrap();
+        std::fs::copy(&path, dir.join("two").join(path.file_name().unwrap())).unwrap();
+        drop(shell);
+        end(&pipe, daemon);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("work"), "ended on purpose, it does not come back");
+        std::fs::remove_dir(&gone).unwrap();
+
+        // The next daemon has the session, and no shells until a window comes.
+        let (pipe, daemon) = start("two");
+        let mut script = beacon_mux::Client::connect(&pipe, None, std::sync::Arc::new(|| {})).unwrap();
+        let have = script.sessions().unwrap();
+        assert_eq!(have.iter().map(|s| (s.name.as_str(), s.panes, s.lost)).collect::<Vec<_>>(), [("work", 0, 4)]);
+        let mut shell = window(&pipe, beacon_mux::ATTACH_AUTO);
+        assert_eq!(shell.session_name(), Some("work"));
+        assert_eq!(shell.tabs.iter().map(|tab| tab.tree.leaves().len()).collect::<Vec<_>>(), [2, 1, 1]);
+        assert_eq!((shell.active, shell.tabs[0].name.as_str()), (1, "api"));
+        let of = |n: usize| shell.tabs[n].session().map(|s| (s.label.clone(), s.cwd.clone())).unwrap();
+        assert_eq!(of(1), ("fix-login".into(), there.display().to_string()));
+        assert_eq!(of(2), (String::new(), String::new()), "its directory is gone");
+        let said = shell.notices.iter().map(|n| n.lines.concat()).collect::<String>();
+        assert!(said.contains("is back as it was") && said.contains("gone"), "{said}");
+        // Once the window has said how they stand, they are shells like others.
+        shell.save_layout();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let have = script.sessions().unwrap();
+            if have.iter().map(|s| (s.name.as_str(), s.panes, s.lost)).collect::<Vec<_>>() == [("work", 4, 0)] {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{have:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop((shell, script));
+        end(&pipe, daemon);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

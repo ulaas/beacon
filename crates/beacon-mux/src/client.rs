@@ -16,6 +16,8 @@ use tokio::sync::mpsc as async_mpsc;
 const EVENTS_MAX: usize = 256;
 /// How long the daemon has to answer a greeting.
 const GREETING: Duration = Duration::from_secs(10);
+/// How long what a [`Client`] said before it was dropped may take to go out.
+const LAST_WORDS: Duration = Duration::from_secs(5);
 /// Input is sent in pieces of this size, so a long paste is no one
 /// message too long to send.
 const INPUT_PART: usize = 1 << 20;
@@ -119,6 +121,10 @@ pub struct Client {
     /// there. They are not in `layout`, their panes are in `panes`, and
     /// the daemon gives them this once only.
     pub pending_tabs: Vec<Vec<u8>>,
+    /// The panes of this window's session whose shells ended with an
+    /// earlier daemon, when the computer went down for one: for the
+    /// window to start anew. `layout` has them where they were.
+    pub lost: Vec<PaneInfo>,
     /// The session this connection shows as a window, or empty.
     pub session: String,
     /// Whether this connection had to start the daemon.
@@ -130,6 +136,7 @@ struct Greeting {
     panes: Vec<PaneInfo>,
     layout: Vec<u8>,
     pending_tabs: Vec<Vec<u8>>,
+    lost: Vec<PaneInfo>,
     session: String,
     started: bool,
 }
@@ -226,7 +233,7 @@ impl Client {
                     });
                     let greeting = greeting.await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the session daemon did not answer the greeting"))??;
                     match greeting {
-                        ServerMsg::Hello { version, session, layout, pending_tabs, panes } if version == VERSION => Ok((r, w, Greeting { panes, layout, pending_tabs, session, started })),
+                        ServerMsg::Hello { version, session, layout, pending_tabs, lost, panes } if version == VERSION => Ok((r, w, Greeting { panes, layout, pending_tabs, lost, session, started })),
                         ServerMsg::Hello { version, .. } => Err(io::Error::new(io::ErrorKind::Unsupported, format!("the running session daemon speaks version {version}, this program version {VERSION}; `beacon --end-sessions` ends it and its shells"))),
                         ServerMsg::Taken { session } => Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("session {session} is open in another window"))),
                         _ => Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected answer from the session daemon")),
@@ -282,10 +289,11 @@ impl Client {
                         // ask for is dropped when it has no room, an answer is not.
                         let asked = matches!(event, Event::Spawned { .. } | Event::SpawnFailed { .. } | Event::Text { .. } | Event::Panes { .. } | Event::Sessions { .. } | Event::State { .. } | Event::Focused { .. });
                         if !deliver(&event_tx, event, !window && !asked).await {
-                            break; // the Client was dropped
+                            return true; // the Client was dropped
                         }
                         wake();
                     }
+                    false
                 };
                 let writer = async {
                     while let Some(msg) = outbox.recv().await {
@@ -301,10 +309,16 @@ impl Client {
                     }
                 };
                 // Either side ending ends the connection: the daemon going
-                // away, or the Client being dropped.
+                // away, or the Client being dropped. What that one said
+                // last still goes out, whichever way its end is noticed.
+                let mut writer = std::pin::pin!(writer);
                 tokio::select! {
-                    _ = reader => {}
-                    _ = writer => {}
+                    dropped = reader => {
+                        if dropped {
+                            let _ = tokio::time::timeout(LAST_WORDS, writer).await;
+                        }
+                    }
+                    _ = &mut writer => {}
                 }
                 // Whichever it was, a Client still there is told.
                 if deliver(&event_tx, Event::Disconnected, false).await {
@@ -312,11 +326,11 @@ impl Client {
                 }
             });
         });
-        let Greeting { panes, layout, pending_tabs, session, started } = hello_rx.recv().map_err(|_| io::Error::other("the connection thread ended early"))??;
+        let Greeting { panes, layout, pending_tabs, lost, session, started } = hello_rx.recv().map_err(|_| io::Error::other("the connection thread ended early"))??;
         if window {
             let _ = out.send(ClientMsg::Window { pid: std::process::id() });
         }
-        Ok(Client { out, events, backlog: Default::default(), next_req: 1, window, panes, layout, pending_tabs, session, started_daemon: started })
+        Ok(Client { out, events, backlog: Default::default(), next_req: 1, window, panes, layout, pending_tabs, lost, session, started_daemon: started })
     }
 
     fn send(&self, msg: ClientMsg) {
