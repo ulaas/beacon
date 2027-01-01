@@ -56,7 +56,10 @@ fn main() {
     let target = env::var("TARGET").unwrap();
     let windows = target.contains("windows");
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let vendor = manifest.join("../../vendor/libghostty-vt");
+    // Without `..` in it: Zig runs a program from inside the dependencies,
+    // and Windows refuses to when the path to it passes 260 characters.
+    let root = manifest.ancestors().nth(2).expect("the crate is two levels below the workspace");
+    let vendor = root.join("vendor").join("libghostty-vt");
 
     let prefix = match env::var_os("BEACON_GHOSTTY_VT_PREFIX") {
         Some(p) => PathBuf::from(p),
